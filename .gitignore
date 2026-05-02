@@ -1,3 +1,4 @@
+#General stuff
 *.logs
 *.pyc
 .DStore
@@ -13,3 +14,7 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# AI
+.claudeignore
+.claude/*

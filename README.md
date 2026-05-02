@@ -24,7 +24,7 @@ git clone https://github.com/youruser/sales-inventory-toolkit.git
 cd sales-inventory-toolkit
 
 # 2. Install dependencies
-pip install pandas openpyxl anthropic
+pip install pandas openpyxl anthropic python-dotenv
 
 # 3. Add your API key (enables AI commentary — tools work without it too)
 export ANTHROPIC_API_KEY="sk-..."
