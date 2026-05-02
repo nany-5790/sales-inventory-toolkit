@@ -4,6 +4,7 @@ Three practical Python tools for cleaning vendor data, evaluating deals, and sur
 
 Each script runs in under 60 seconds, accepts any real-world Excel or CSV input, and outputs a professional, color-coded Excel file ready for non-technical teams.
 
+Include Claude's skills ready to use
 ---
 
 ## Tools
