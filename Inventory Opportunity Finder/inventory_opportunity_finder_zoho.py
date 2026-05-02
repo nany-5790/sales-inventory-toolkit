@@ -33,7 +33,7 @@ Variables opcionales:
   ZOHO_API_BASE_URL    (default: https://www.zohoapis.com)
 
 Requirements:
-  pip install pandas openpyxl anthropic requests
+  pip install pandas openpyxl anthropic requests python-dotenv
 """
 
 import os
@@ -41,7 +41,13 @@ import re
 import sys
 import time
 import argparse
+from pathlib import Path
 from datetime import datetime, timedelta
+
+from dotenv import load_dotenv
+
+# Carga el .env desde la raíz del proyecto (un nivel arriba de este script)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import pandas as pd
 import requests
