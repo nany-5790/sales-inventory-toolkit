@@ -33,6 +33,12 @@ Requirements:
   pip install pandas openpyxl anthropic requests python-dotenv
 """
 
+import anthropic
+from openpyxl.utils import get_column_letter
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl import Workbook
+import requests
+import pandas as pd
 import os
 import re
 import sys
@@ -47,12 +53,6 @@ from dotenv import load_dotenv
 # Carga el .env desde la raíz del proyecto (un nivel arriba de este script)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-import pandas as pd
-import requests
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-import anthropic
 
 # ─────────────────────────────────────────────────────────────────────────────
 # CONFIG
@@ -102,13 +102,15 @@ class ZohoAuth:
     """Gestiona el token de acceso OAuth 2.0 usando refresh token."""
 
     def __init__(self):
-        self.client_id     = os.environ["ZOHO_CLIENT_ID"]
+        self.client_id = os.environ["ZOHO_CLIENT_ID"]
         self.client_secret = os.environ["ZOHO_CLIENT_SECRET"]
         self.refresh_token = os.environ["ZOHO_REFRESH_TOKEN"]
-        self.accounts_url  = os.environ.get("ZOHO_ACCOUNTS_URL", "https://accounts.zoho.com")
-        self.api_base      = os.environ.get("ZOHO_API_BASE_URL", "https://www.zohoapis.com")
+        self.accounts_url = os.environ.get(
+            "ZOHO_ACCOUNTS_URL", "https://accounts.zoho.com")
+        self.api_base = os.environ.get(
+            "ZOHO_API_BASE_URL", "https://www.zohoapis.com")
         self._access_token = None
-        self._expires_at   = 0
+        self._expires_at = 0
 
     def access_token(self) -> str:
         if time.time() < self._expires_at - 60:
@@ -131,7 +133,7 @@ class ZohoAuth:
         if "access_token" not in data:
             raise RuntimeError(f"Token refresh failed: {data}")
         self._access_token = data["access_token"]
-        self._expires_at   = time.time() + data.get("expires_in", 3600)
+        self._expires_at = time.time() + data.get("expires_in", 3600)
         print("[zoho] Access token refreshed.")
         return self._access_token
 
@@ -152,9 +154,9 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
     print(f"STEP 1 — FETCHING FROM ZOHO CRM ({module})")
     print("=" * 60)
 
-    url        = f"{auth.api_base}/crm/v2/{module}"
+    url = f"{auth.api_base}/crm/v2/{module}"
     all_records = []
-    page       = 1
+    page = 1
 
     while True:
         params = {
@@ -162,7 +164,8 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
             "page":     page,
             "per_page": 200,
         }
-        resp = requests.get(url, headers=auth.headers(), params=params, timeout=30)
+        resp = requests.get(url, headers=auth.headers(),
+                            params=params, timeout=30)
         resp.raise_for_status()
         body = resp.json()
 
@@ -171,7 +174,8 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
             break
 
         all_records.extend(records)
-        print(f"  Page {page}: fetched {len(records)} records (total: {len(all_records)})")
+        print(
+            f"  Page {page}: fetched {len(records)} records (total: {len(all_records)})")
 
         info = body.get("info", {})
         if not info.get("more_records", False):
@@ -270,7 +274,8 @@ Respond ONLY with valid JSON. No explanation. Example format:
         messages=[{"role": "user", "content": prompt}],
     )
     raw = response.content[0].text.strip()
-    raw = re.sub(r"^```json\s*|^```\s*|```$", "", raw, flags=re.MULTILINE).strip()
+    raw = re.sub(r"^```json\s*|^```\s*|```$", "",
+                 raw, flags=re.MULTILINE).strip()
     col_map = json.loads(raw)
 
     print("  Detected types:")
@@ -322,7 +327,7 @@ def parse_date(val):
 def valid_email(val) -> str:
     if pd.isna(val) or str(val).strip() in ("", "None", "nan"):
         return pd.NA
-    val = str(val).strip()
+    val = str(val).strip().lower()
     if re.match(r"^[\w.+-]+@[\w-]+\.[a-zA-Z]{2,}$", val):
         return val
     return f"INVALID: {val}"
@@ -340,30 +345,64 @@ def normalize_text(series: pd.Series) -> pd.Series:
 def normalize_phone(val) -> str:
     if pd.isna(val):
         return ""
-    digits = re.sub(r"\D", "", str(val))
+    digits = re.sub(r"\D", "", str(val).split(".")[0])
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
     return digits if digits else ""
 
 
 def build_qa_flags(row: pd.Series, cols: dict) -> str:
     flags = []
-    text_col  = next(iter(cols.get("text",  [])), None)
-    date_col  = next(iter(cols.get("date",  [])), None)
-    price_col = next(iter(cols.get("price", [])), None)
-    email_col = next(iter(cols.get("email", [])), None)
 
-    if text_col  and pd.isna(row.get(text_col)):
-        flags.append("missing_name")
-    if date_col  and pd.isna(row.get(date_col)):
-        flags.append("invalid_date")
-    if price_col and pd.isna(row.get(price_col)):
-        flags.append("invalid_price")
-    if email_col and str(row.get(email_col, "")).startswith("INVALID"):
-        flags.append("invalid_email")
-    if not flags:
-        for col in cols.get("quantity", []):
-            if pd.isna(row.get(col)):
-                flags.append("missing_quantity")
-                break
+    # ── Texto: revisar TODAS las columnas, no solo la primera ─────────────────
+    for col in cols.get("text", []):
+        val = row.get(col)
+        if pd.isna(val) or str(val).strip() in ("", "None", "Nan"):
+            slug = col.lower().replace(" ", "_")
+            flags.append(f"missing_{slug}")
+
+    # ── Fecha ─────────────────────────────────────────────────────────────────
+    for col in cols.get("date", []):
+        if pd.isna(row.get(col)):
+            flags.append("invalid_date")
+            break
+
+    # ── Precio ────────────────────────────────────────────────────────────────
+    for col in cols.get("price", []):
+        if pd.isna(row.get(col)):
+            flags.append("invalid_price")
+            break
+
+    # ── Email ─────────────────────────────────────────────────────────────────
+    for col in cols.get("email", []):
+        email_val = row.get(col)
+        if pd.isna(email_val) or str(email_val).strip() == "":
+            flags.append("missing_email")
+        elif str(email_val).startswith("INVALID"):
+            flags.append("invalid_email")
+
+    # ── Teléfono: marcar vacíos ────────────────────────────────────────────────
+    for col in cols.get("phone", []):
+        val = row.get(col)
+        if pd.isna(val) or str(val).strip() == "":
+            slug = col.lower().replace(" ", "_")
+            flags.append(f"missing_{slug}")
+
+    # ── Categoría: marcar campos de ubicación/estado vacíos ───────────────────
+    location_keywords = ("state", "country", "region", "city", "estado", "pais", "ciudad")
+    for col in cols.get("category", []):
+        if any(kw in col.lower() for kw in location_keywords):
+            val = row.get(col)
+            if pd.isna(val) or str(val).strip() in ("", "None", "Nan"):
+                slug = col.lower().replace(" ", "_")
+                flags.append(f"missing_{slug}")
+
+    # ── Cantidad ──────────────────────────────────────────────────────────────
+    for col in cols.get("quantity", []):
+        if pd.isna(row.get(col)):
+            flags.append("missing_quantity")
+            break
+
     return " | ".join(flags) if flags else "OK"
 
 
@@ -429,17 +468,19 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
         missing_mask = df[col].isna()
         if missing_mask.any():
             df.loc[missing_mask, col] = range(9000, 9000 + missing_mask.sum())
-            print(f"  Filled {missing_mask.sum()} missing IDs with placeholders")
+            print(
+                f"  Filled {missing_mask.sum()} missing IDs with placeholders")
 
     price_cols = resolved.get("price", [])
-    qty_cols   = resolved.get("quantity", [])
+    qty_cols = resolved.get("quantity", [])
     if price_cols and qty_cols:
         df["total_calculated"] = df[price_cols[0]] * df[qty_cols[0]]
         resolved["total"] = ["total_calculated"]
 
-    df["qa_flags"] = df.apply(lambda row: build_qa_flags(row, resolved), axis=1)
+    df["qa_flags"] = df.apply(
+        lambda row: build_qa_flags(row, resolved), axis=1)
 
-    ok_count  = (df["qa_flags"] == "OK").sum()
+    ok_count = (df["qa_flags"] == "OK").sum()
     bad_count = len(df) - ok_count
     print(f"\n  QA summary: {ok_count} clean rows / {bad_count} flagged rows")
 
@@ -451,7 +492,7 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _styles():
-    thin   = Side(border_style="thin", color=COLORS["border"])
+    thin = Side(border_style="thin", color=COLORS["border"])
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     return {
         "h_font":  Font(bold=True, color=COLORS["header_text"], size=11, name="Arial"),
@@ -469,8 +510,9 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
     ws.title = "Clean Data"
     s = _styles()
 
-    order = ["id", "text", "date", "quantity", "price", "total", "category", "email", "phone"]
-    cols  = []
+    order = ["id", "text", "date", "quantity",
+             "price", "total", "category", "email", "phone"]
+    cols = []
     for dtype in order:
         cols.extend(resolved.get(dtype, []))
     cols.append("qa_flags")
@@ -479,11 +521,14 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
 
     for c_idx, h in enumerate(display, 1):
         cell = ws.cell(row=1, column=c_idx, value=h)
-        cell.font = s["h_font"]; cell.fill = s["h_fill"]
-        cell.alignment = s["center"]; cell.border = s["border"]
+        cell.font = s["h_font"]
+        cell.fill = s["h_fill"]
+        cell.alignment = s["center"]
+        cell.border = s["border"]
 
     for r_idx, (_, row) in enumerate(df[cols[:-1]].iterrows(), 2):
-        qa = str(df.loc[row.name, "qa_flags"]) if "qa_flags" in df.columns else "OK"
+        qa = str(df.loc[row.name, "qa_flags"]
+                 ) if "qa_flags" in df.columns else "OK"
         for c_idx, col in enumerate(cols[:-1], 1):
             val = row[col]
             if pd.isna(val):
@@ -494,12 +539,14 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
                 except Exception:
                     pass
             cell = ws.cell(row=r_idx, column=c_idx, value=val)
-            cell.font = s["d_font"]; cell.border = s["border"]
+            cell.font = s["d_font"]
+            cell.border = s["border"]
             if col in resolved.get("price", []) or col == "total_calculated":
                 cell.number_format = "$#,##0.00"
 
         qa_cell = ws.cell(row=r_idx, column=len(cols), value=qa)
-        qa_cell.font = s["d_font"]; qa_cell.border = s["border"]
+        qa_cell.font = s["d_font"]
+        qa_cell.border = s["border"]
         qa_cell.fill = s["ok_fill"] if qa == "OK" else s["w_fill"]
 
     for c_idx, col in enumerate(cols, 1):
@@ -524,7 +571,8 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict, modul
     s = _styles()
 
     ws["A1"] = f"ZOHO CRM {module.upper()} — Executive Summary"
-    ws["A1"].font = Font(bold=True, size=14, color=COLORS["header_bg"], name="Arial")
+    ws["A1"].font = Font(bold=True, size=14,
+                         color=COLORS["header_bg"], name="Arial")
 
     total_cols = sum(len(resolved.get(t, [])) for t in
                      ["id", "text", "date", "quantity", "price", "total",
@@ -533,14 +581,19 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict, modul
 
     metrics = [
         ("Total records",   f"=COUNTA('Clean Data'!A2:A100000)"),
-        ("Clean rows (OK)", f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"OK\")"),
-        ("Flagged rows",    f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"<>OK\")"),
-        ("Missing emails",  f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"*invalid_email*\")"),
+        ("Clean rows (OK)",
+         f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"OK\")"),
+        ("Flagged rows",
+         f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"<>OK\")"),
+        ("Missing emails",
+         f"=COUNTIF('Clean Data'!{qa_letter}2:{qa_letter}100000,\"*invalid_email*\")"),
     ]
 
     for i, (label, formula) in enumerate(metrics, 3):
-        ws.cell(row=i, column=1, value=label).font = Font(bold=True, name="Arial", size=10)
-        ws.cell(row=i, column=2, value=formula).font = Font(name="Arial", size=10)
+        ws.cell(row=i, column=1, value=label).font = Font(
+            bold=True, name="Arial", size=10)
+        ws.cell(row=i, column=2, value=formula).font = Font(
+            name="Arial", size=10)
 
     ws.column_dimensions["A"].width = 24
     ws.column_dimensions["B"].width = 18
@@ -548,14 +601,16 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict, modul
 
 def _write_issues_sheet(wb: Workbook, df: pd.DataFrame) -> None:
     ws = wb.create_sheet("Issues Log")
-    s  = _styles()
+    s = _styles()
 
     headers = ["#", "Row ID", "Name", "Problem", "Suggested Action"]
     for c_idx, h in enumerate(headers, 1):
         cell = ws.cell(row=1, column=c_idx, value=h)
-        cell.font = s["h_font"]; cell.fill = s["h_fill"]; cell.border = s["border"]
+        cell.font = s["h_font"]
+        cell.fill = s["h_fill"]
+        cell.border = s["border"]
 
-    issues   = df[df["qa_flags"] != "OK"].reset_index(drop=True)
+    issues = df[df["qa_flags"] != "OK"].reset_index(drop=True)
     name_col = next(
         (c for c in df.columns if c.strip().lower() in
          ("account_name", "full_name", "name", "contact", "company")),
@@ -565,14 +620,32 @@ def _write_issues_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
     for i, (_, row) in enumerate(issues.iterrows(), 2):
         flags = str(row["qa_flags"])
-        if "invalid_email"    in flags: action = "Fix email format"
-        elif "invalid_date"   in flags: action = "Re-enter date"
-        elif "invalid_price"  in flags: action = "Confirm revenue with account"
-        elif "missing_name"   in flags: action = "Identify record"
-        elif "missing_quantity" in flags: action = "Confirm quantity"
-        else:                           action = "Review manually"
+        # Determinar acción sugerida según el tipo de problema más grave
+        if "invalid_email" in flags:
+            action = "Fix email format"
+        elif "missing_email" in flags:
+            action = "Add contact email"
+        elif "invalid_date" in flags:
+            action = "Re-enter date"
+        elif "invalid_price" in flags:
+            action = "Confirm value with account"
+        elif "missing_quantity" in flags:
+            action = "Confirm quantity"
+        elif any(f.startswith("missing_") and "phone" in f or
+                 f.startswith("missing_") and "mobile" in f
+                 for f in flags.split(" | ")):
+            action = "Add phone number"
+        elif any(f.startswith("missing_") and any(k in f for k in
+                 ("state", "country", "region", "city", "estado", "pais"))
+                 for f in flags.split(" | ")):
+            action = "Complete location data"
+        elif any(f.startswith("missing_") for f in flags.split(" | ")):
+            action = "Complete missing fields in CRM"
+        else:
+            action = "Review manually"
 
-        ws.append([i - 1, row.get(id_col, ""), row.get(name_col, ""), flags, action])
+        ws.append([i - 1, row.get(id_col, ""),
+                  row.get(name_col, ""), flags, action])
         ws.cell(row=i, column=4).fill = s["w_fill"]
 
     for col_letter, w in zip(["A", "B", "C", "D", "E"], [5, 10, 28, 38, 28]):
@@ -596,10 +669,11 @@ def write_output(df: pd.DataFrame, resolved: dict, output_path: str, module: str
 # ─────────────────────────────────────────────────────────────────────────────
 
 def print_summary(df: pd.DataFrame, output_path: str) -> None:
-    total   = len(df)
-    ok      = (df["qa_flags"] == "OK").sum()
+    total = len(df)
+    ok = (df["qa_flags"] == "OK").sum()
     flagged = total - ok
-    issues  = df[df["qa_flags"] != "OK"]["qa_flags"].str.split(" | ").explode().value_counts()
+    issues = df[df["qa_flags"] != "OK"]["qa_flags"].str.split(
+        " | ").explode().value_counts()
 
     print("\n" + "=" * 60)
     print("DONE — SUMMARY")
@@ -620,7 +694,8 @@ def print_summary(df: pd.DataFrame, output_path: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="Vendor Data Normalizer — Zoho CRM edition")
+    parser = argparse.ArgumentParser(
+        description="Vendor Data Normalizer — Zoho CRM edition")
     parser.add_argument("--module",  "-m", default="Accounts",
                         help="Módulo Zoho CRM: Accounts | Contacts | Leads (default: Accounts)")
     parser.add_argument("--fields",  "-f",
@@ -632,7 +707,8 @@ def main():
     # Validar variables de entorno
     for var in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN"):
         if not os.environ.get(var):
-            print(f"[error] Variable de entorno requerida no configurada: {var}")
+            print(
+                f"[error] Variable de entorno requerida no configurada: {var}")
             sys.exit(1)
 
     module = args.module
@@ -652,7 +728,7 @@ def main():
     # Pipeline
     audit(df_raw)
     headers = list(df_raw.columns)
-    sample  = df_raw.head(5).values.tolist()
+    sample = df_raw.head(5).values.tolist()
     col_map = detect_column_types(headers, sample)
 
     df_clean, resolved = run_pipeline(df_raw, col_map)

@@ -4,6 +4,7 @@
 .DStore
 .DS_Store
 .idea/
+.xlsx
 
 # Environments
 .env
