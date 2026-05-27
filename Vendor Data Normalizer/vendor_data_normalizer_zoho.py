@@ -44,6 +44,7 @@ import re
 import sys
 import json
 import time
+import fcntl
 import argparse
 from pathlib import Path
 from datetime import datetime
@@ -92,6 +93,42 @@ DEFAULT_FIELDS = {
         "Lead_Status", "Lead_Source", "Created_Time",
     ],
 }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WRITE LOCK
+# ─────────────────────────────────────────────────────────────────────────────
+
+class WriteLock:
+    """
+    Previene que dos instancias del script ejecuten un writeback en paralelo.
+    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    """
+
+    def __init__(self, path: str):
+        self._path = path
+        self._fh   = None
+
+    def __enter__(self):
+        self._fh = open(self._path, "w")
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._fh.close()
+            raise SystemExit(
+                f"\n[lock] Otra instancia ya está ejecutando un writeback "
+                f"({self._path}).\nEspera que termine e intenta de nuevo."
+            )
+        return self
+
+    def __exit__(self, *_):
+        if self._fh:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+            try:
+                os.unlink(self._path)
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -154,6 +191,10 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
     print(f"STEP 1 — FETCHING FROM ZOHO CRM ({module})")
     print("=" * 60)
 
+    # Modified_Time siempre se necesita para el optimistic locking del writeback
+    if "Modified_Time" not in fields:
+        fields = fields + ["Modified_Time"]
+
     url = f"{auth.api_base}/crm/v2/{module}"
     all_records = []
     page = 1
@@ -208,6 +249,9 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
         df["_zoho_id"] = df["id"]
         if "id" not in [f.lower() for f in fields]:
             df = df.drop(columns=["id"], errors="ignore")
+    # _modified_time se usa en el writeback para detectar conflictos concurrentes
+    if "Modified_Time" in df.columns:
+        df["_modified_time"] = df["Modified_Time"]
 
     print(f"  Total records: {len(df)} × {len(df.columns)} columns")
     return df
@@ -627,15 +671,44 @@ def writeback_to_zoho(
                for i in range(0, len(write_df), batch_size)]
 
     for batch_num, batch in enumerate(batches, 1):
+        # Pre-flight: verificar Modified_Time para detectar modificaciones concurrentes
+        current_times: dict[str, str] = {}
+        if "_modified_time" in write_df.columns:
+            ids_param = ",".join(str(r["_zoho_id"]) for _, r in batch.iterrows())
+            chk = requests.get(
+                f"{auth.api_base}/crm/v2/{module}",
+                headers=auth.headers(),
+                params={"ids": ids_param, "fields": "id,Modified_Time"},
+                timeout=30,
+            )
+            if chk.status_code == 200:
+                for rec in chk.json().get("data", []):
+                    current_times[str(rec["id"])] = rec.get("Modified_Time", "")
+
         payload_records = []
+        skipped_conflict = 0
 
         for _, row in batch.iterrows():
-            record = {"id": str(row["_zoho_id"])}
+            rec_id  = str(row["_zoho_id"])
+            stored  = str(row.get("_modified_time") or "")
+            current = current_times.get(rec_id, "")
+            if current_times and stored and current and current != stored:
+                print(f"  ⚠️  Conflicto id={rec_id}: modificado externamente — saltando.")
+                skipped_conflict += 1
+                total_err += 1
+                continue
+            record = {"id": rec_id}
             for col in writable_cols:
                 serialized = _serialize_value(row.get(col), col, resolved)
                 if serialized is not None:
                     record[col] = serialized
             payload_records.append(record)
+
+        if skipped_conflict:
+            print(f"  [concurrency] {skipped_conflict} registros saltados por conflicto en batch {batch_num}.")
+        if not payload_records:
+            print(f"  Batch {batch_num}: sin registros para actualizar.")
+            continue
 
         # Mostrar todos los payloads para diagnóstico
         print(f"\n  [debug] Payloads batch {batch_num}:")
@@ -1066,10 +1139,13 @@ def main():
     module = args.module
     auth   = ZohoAuth()
 
+    lock_path = str(Path(__file__).parent / f".vendor_normalizer_{module.lower()}.lock")
+
     # ── Modo --from-excel: lee el Excel editado y hace writeback directo ──────
     if args.from_excel:
         df_edited, resolved = load_from_excel(args.from_excel)
-        writeback_to_zoho(auth, df_edited, resolved, module)
+        with WriteLock(lock_path):
+            writeback_to_zoho(auth, df_edited, resolved, module)
         return
 
     # ── Modo normal: fetch → pipeline → Excel → (opcional) writeback ──────────
@@ -1093,7 +1169,8 @@ def main():
     print_summary(df_clean, output_path)
 
     if args.writeback:
-        writeback_to_zoho(auth, df_clean, resolved, module)
+        with WriteLock(lock_path):
+            writeback_to_zoho(auth, df_clean, resolved, module)
     else:
         ok_count = (df_clean["qa_flags"] == "OK").sum()
         print(f"[info] Writeback omitido. "

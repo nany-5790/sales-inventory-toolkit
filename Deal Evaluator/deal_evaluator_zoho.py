@@ -47,6 +47,7 @@ import re
 import sys
 import json
 import time
+import fcntl
 import argparse
 from pathlib import Path
 from datetime import datetime
@@ -97,6 +98,42 @@ COLORS = {
 }
 
 DEFAULT_LOG_FILE = "deal_log_zoho.xlsx"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WRITE LOCK
+# ─────────────────────────────────────────────────────────────────────────────
+
+class WriteLock:
+    """
+    Previene que dos instancias del script registren notas en paralelo sobre el mismo deal.
+    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    """
+
+    def __init__(self, path: str):
+        self._path = path
+        self._fh   = None
+
+    def __enter__(self):
+        self._fh = open(self._path, "w")
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._fh.close()
+            raise SystemExit(
+                f"\n[lock] Otra instancia ya está registrando una nota en Zoho "
+                f"({self._path}).\nEspera que termine e intenta de nuevo."
+            )
+        return self
+
+    def __exit__(self, *_):
+        if self._fh:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+            try:
+                os.unlink(self._path)
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -647,7 +684,9 @@ def main():
         print_report(result, commentary)
         append_to_log(result, commentary, args.log)
         if args.deal_name:
-            log_note_to_zoho(auth, result, commentary, args.deal_name)
+            lock_path = str(Path(__file__).parent / ".deal_evaluator_zoho.lock")
+            with WriteLock(lock_path):
+                log_note_to_zoho(auth, result, commentary, args.deal_name)
         return
 
     # ── Demo: evaluar los primeros 3 productos únicos del historial ───────────

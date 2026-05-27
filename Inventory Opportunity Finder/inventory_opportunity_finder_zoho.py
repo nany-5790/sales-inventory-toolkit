@@ -42,6 +42,7 @@ import os
 import re
 import sys
 import time
+import fcntl
 import argparse
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -84,6 +85,42 @@ COLORS = {
 }
 
 OUTPUT_FILE = "inventory_opportunities_zoho.xlsx"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WRITE LOCK
+# ─────────────────────────────────────────────────────────────────────────────
+
+class WriteLock:
+    """
+    Previene que dos instancias del script ejecuten un writeback en paralelo.
+    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    """
+
+    def __init__(self, path: str):
+        self._path = path
+        self._fh   = None
+
+    def __enter__(self):
+        self._fh = open(self._path, "w")
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self._fh.close()
+            raise SystemExit(
+                f"\n[lock] Otra instancia ya está ejecutando un writeback "
+                f"({self._path}).\nEspera que termine e intenta de nuevo."
+            )
+        return self
+
+    def __exit__(self, *_):
+        if self._fh:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+            try:
+                os.unlink(self._path)
+            except OSError:
+                pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -176,6 +213,8 @@ def fetch_inventory_items(auth: ZohoAuth) -> pd.DataFrame:
                 "Last Restock Date":  item.get("last_modified_time", "")[:10] if item.get("last_modified_time") else "",
                 "Supplier Lead Time (days)": item.get("lead_time_for_purchase", 14),
                 "_item_id":           item.get("item_id", ""),
+                # Timestamp completo para optimistic locking en writeback
+                "_modified_time":     item.get("last_modified_time", ""),
             })
 
         print(f"  Page {page}: {len(items)} items (total: {len(all_items)})")
@@ -680,18 +719,35 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
         print("  Sin oportunidades detectadas — writeback omitido.")
         return
 
-    today    = datetime.now().strftime("%Y-%m-%d")
-    total_ok  = 0
-    total_err = 0
+    today         = datetime.now().strftime("%Y-%m-%d")
+    total_ok      = 0
+    total_err     = 0
+    total_skipped = 0
 
     print(f"  Items a actualizar: {len(df_action)}\n")
 
     for _, row in df_action.iterrows():
-        item_id = str(row["_item_id"])
-        otype   = str(row["opportunity_type"])
-        score   = row["opportunity_score"]
-        name    = str(row.get("Product Name", item_id))
-        action  = _ACTION_MESSAGES.get(otype, "Revisar.")
+        item_id    = str(row["_item_id"])
+        otype      = str(row["opportunity_type"])
+        score      = row["opportunity_score"]
+        name       = str(row.get("Product Name", item_id))
+        action     = _ACTION_MESSAGES.get(otype, "Revisar.")
+        stored_mt  = str(row.get("_modified_time") or "")
+
+        # Optimistic lock: verificar que nadie modificó el item desde el fetch
+        if stored_mt:
+            chk = requests.get(
+                f"{auth.api_base}/inventory/v1/items/{item_id}",
+                headers=auth.inv_headers(),
+                params={"organization_id": auth.org_id},
+                timeout=30,
+            )
+            if chk.status_code == 200:
+                current_mt = chk.json().get("item", {}).get("last_modified_time", "")
+                if current_mt and current_mt != stored_mt:
+                    print(f"  ⚠️  {name[:35]:<35}  Conflicto: modificado externamente — saltando.")
+                    total_skipped += 1
+                    continue
 
         description = f"[ANÁLISIS {today} | {otype} | Score {score:.1f}] {action}"
 
@@ -711,7 +767,8 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
             total_err += 1
 
     print("-" * 60)
-    print(f"  Writeback complete — ✅ {total_ok} actualizados  ❌ {total_err} errores")
+    print(f"  Writeback complete — ✅ {total_ok} actualizados  "
+          f"⚠️  {total_skipped} conflictos  ❌ {total_err} errores")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -758,7 +815,9 @@ def main():
     print(f"\n[done] {args.output} listo.\n")
 
     if args.writeback:
-        writeback_to_zoho_inventory(auth, df_analyzed)
+        lock_path = str(Path(__file__).parent / ".inventory_finder_zoho.lock")
+        with WriteLock(lock_path):
+            writeback_to_zoho_inventory(auth, df_analyzed)
     else:
         n_action = (df_analyzed["opportunity_type"] != "OK").sum()
         print(f"[info] Writeback omitido. "
