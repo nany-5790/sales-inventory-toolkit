@@ -1,42 +1,42 @@
 """
 deal_evaluator_zoho.py
 ─────────────────────────────────────────────────────────────────────────────
-Versión Zoho del evaluador de deals.
+Zoho CRM edition of the deal evaluator.
 
-En lugar de leer un Excel local de historial, obtiene los deals cerrados
-(Closed Won) directamente desde Zoho CRM usando OAuth 2.0 con refresh token.
+Instead of reading a local history Excel, fetches closed deals (Closed Won)
+directly from Zoho CRM using OAuth 2.0 with a refresh token.
 
-Flujo:
-  1. Autentica contra Zoho CRM con refresh token
-  2. Descarga deals en stage "Closed Won" como historial de precios
-  3. Para cada deal, obtiene los productos asociados (line items)
-  4. Evalúa el deal propuesto contra el historial histórico
-  5. Genera comentario con Claude API
-  6. Registra el resultado en Excel local (deal_log_zoho.xlsx)
-  7. Opcionalmente crea una nota en el deal de Zoho CRM
+Flow:
+  1. Authenticate against Zoho CRM with refresh token
+  2. Download Closed Won deals as price history
+  3. For each deal, fetch associated products (line items)
+  4. Evaluate the proposed deal against historical data
+  5. Generate commentary with the Claude API
+  6. Log the result to a local Excel file (deal_log_zoho.xlsx)
+  7. Optionally create a note on the deal in Zoho CRM
 
 Usage:
-  # Evaluar un deal individual
+  # Evaluate a single deal
   python deal_evaluator_zoho.py --product "Laptop" --qty 10 --price 1050
 
-  # Modo batch desde CSV (columnas: product, quantity, price)
-  python deal_evaluator_zoho.py --batch propuestas.csv
+  # Batch mode from CSV (columns: product, quantity, price)
+  python deal_evaluator_zoho.py --batch proposals.csv
 
-  # Sin argumentos: corre demo con los primeros 3 productos del historial
+  # No arguments: runs a demo with the first 3 products from history
   python deal_evaluator_zoho.py
 
-Variables de entorno requeridas:
+Required environment variables:
   ZOHO_CLIENT_ID
   ZOHO_CLIENT_SECRET
   ZOHO_REFRESH_TOKEN
 
-Variables opcionales:
+Optional:
   ZOHO_ACCOUNTS_URL        (default: https://accounts.zoho.com)
   ZOHO_API_BASE_URL        (default: https://www.zohoapis.com)
   ZOHO_DEAL_STAGE          (default: "Closed Won")
-  ZOHO_PRICE_FIELD         (campo del deal con precio unitario, default: "Unit_Price")
-  ZOHO_PRODUCT_FIELD       (campo del deal con nombre de producto, default: "Product_Name")
-  ZOHO_QTY_FIELD           (campo del deal con cantidad, default: "Quantity")
+  ZOHO_PRICE_FIELD         (deal field for unit price, default: "Unit_Price")
+  ZOHO_PRODUCT_FIELD       (deal field for product name, default: "Product_Name")
+  ZOHO_QTY_FIELD           (deal field for quantity, default: "Quantity")
 
 Requirements:
   pip install pandas openpyxl anthropic requests python-dotenv
@@ -55,7 +55,7 @@ from typing import Optional
 
 from dotenv import load_dotenv
 
-# Carga el .env desde la raíz del proyecto (un nivel arriba de este script)
+# Load .env from the project root (one level above this script)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import pandas as pd
@@ -106,8 +106,8 @@ DEFAULT_LOG_FILE = "deal_log_zoho.xlsx"
 
 class WriteLock:
     """
-    Previene que dos instancias del script registren notas en paralelo sobre el mismo deal.
-    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    Prevents two script instances from logging notes in parallel on the same deal.
+    Uses fcntl.flock (advisory lock) — released automatically if the process dies.
     """
 
     def __init__(self, path: str):
@@ -121,8 +121,8 @@ class WriteLock:
         except BlockingIOError:
             self._fh.close()
             raise SystemExit(
-                f"\n[lock] Otra instancia ya está registrando una nota en Zoho "
-                f"({self._path}).\nEspera que termine e intenta de nuevo."
+                f"\n[lock] Another instance is already logging a note to Zoho "
+                f"({self._path}).\nWait for it to finish and try again."
             )
         return self
 
@@ -141,7 +141,7 @@ class WriteLock:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class ZohoAuth:
-    """Gestiona el token OAuth 2.0 usando refresh token."""
+    """Manages the OAuth 2.0 access token using a refresh token."""
 
     def __init__(self):
         self.client_id     = os.environ["ZOHO_CLIENT_ID"]
@@ -187,14 +187,14 @@ class ZohoAuth:
 
 def fetch_deal_history(auth: ZohoAuth) -> pd.DataFrame:
     """
-    Descarga todos los deals en stage "Closed Won" (configurable) y sus
-    line items de productos para construir el historial de precios.
+    Downloads all deals in stage "Closed Won" (configurable) and their
+    product line items to build a price history.
 
-    Para cada deal se obtiene:
-      - Nombre de producto (del line item o del campo configurable)
-      - Precio unitario
-      - Cantidad
-      - Fecha de cierre
+    Per deal:
+      - Product name (from line item or configurable field)
+      - Unit price
+      - Quantity
+      - Closing date
 
     Zoho CRM endpoint: GET /crm/v2/Deals
     Line items:        GET /crm/v2/Deals/{id}/Products
@@ -208,12 +208,12 @@ def fetch_deal_history(auth: ZohoAuth) -> pd.DataFrame:
     product_field  = os.environ.get("ZOHO_PRODUCT_FIELD", "Product_Name")
     qty_field      = os.environ.get("ZOHO_QTY_FIELD", "Quantity")
 
-    # Campos base del deal que siempre pedimos
+    # Base deal fields always requested
     base_fields = [
         "Deal_Name", "Stage", "Amount", "Closing_Date",
         "Account_Name", price_field, product_field, qty_field,
     ]
-    # Deduplicar por si alguno ya está en los defaults
+    # Deduplicate in case any field is already in the defaults
     fields = list(dict.fromkeys(base_fields))
 
     url          = f"{auth.api_base}/crm/v2/Deals"
@@ -249,9 +249,9 @@ def fetch_deal_history(auth: ZohoAuth) -> pd.DataFrame:
         print(f"  [warn] No deals found with stage '{stage}'. History will be empty.")
         return pd.DataFrame(columns=["product", "unit_price", "quantity", "closing_date"])
 
-    # ── Intentar obtener line items por deal ──────────────────────────────────
-    # Si el módulo tiene productos asociados, obtenemos precios por producto.
-    # Si no, usamos los campos del deal directamente.
+    # ── Attempt to fetch line items per deal ─────────────────────────────────
+    # If the module has associated products, use per-product prices.
+    # Otherwise fall back to deal-level fields.
     history_rows = []
     print(f"  Fetching product line items for {len(all_records)} deals...")
 
@@ -284,7 +284,7 @@ def fetch_deal_history(auth: ZohoAuth) -> pd.DataFrame:
                         "closing_date": deal_date,
                     })
         else:
-            # Fallback: usar campos del deal
+            # Fallback: use deal-level fields
             product_val = deal.get(product_field) or deal.get("Deal_Name", "Unknown")
             if isinstance(product_val, dict):
                 product_val = product_val.get("name", "Unknown")
@@ -312,17 +312,17 @@ def fetch_deal_history(auth: ZohoAuth) -> pd.DataFrame:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def get_product_stats(df: pd.DataFrame, product: str) -> dict:
-    """Estadísticas de precio histórico para un producto dado."""
+    """Historical price statistics for a given product."""
     subset = df[df["product"].str.lower() == product.lower()].copy()
 
     if subset.empty:
-        print(f"  [warn] No hay historial para '{product}'. Usando stats globales.")
+        print(f"  [warn] No history for '{product}'. Using global stats.")
         subset = df.copy()
 
     prices = pd.to_numeric(subset["unit_price"], errors="coerce").dropna()
 
     if prices.empty:
-        # No hay datos: devolver stats vacías con valores neutros
+        # No data: return empty stats with neutral values
         return {
             "product":  product,
             "n_deals":  0,
@@ -361,7 +361,7 @@ def evaluate_deal(
     hist_min      = stats["min"]
     hist_max      = stats["max"]
 
-    # Sin historial: dar veredicto neutro
+    # No history: give a neutral verdict
     if median == 0:
         price_ratio = 1.0
     else:
@@ -387,13 +387,13 @@ def evaluate_deal(
         lower_bound = hist_min * (1 - PRICE_ALERT_THRESHOLD)
         upper_bound = hist_max * (1 + PRICE_ALERT_THRESHOLD)
         if proposed_price < lower_bound:
-            alerts.append(f"Precio ${proposed_price:.2f} >15% por debajo del mínimo histórico (${hist_min:.2f})")
+            alerts.append(f"Price ${proposed_price:.2f} is >15% below historical min (${hist_min:.2f})")
         if proposed_price > upper_bound:
-            alerts.append(f"Precio ${proposed_price:.2f} >15% por encima del máximo histórico (${hist_max:.2f})")
+            alerts.append(f"Price ${proposed_price:.2f} is >15% above historical max (${hist_max:.2f})")
     if stats["n_deals"] == 0:
-        alerts.append("Sin historial de precios — veredicto basado en margen estimado")
+        alerts.append("No price history — verdict based on estimated margin")
     if quantity > 50:
-        alerts.append(f"Pedido grande: {quantity} unidades — confirmar disponibilidad")
+        alerts.append(f"Large order: {quantity} units — confirm availability")
 
     return {
         "product":        product,
@@ -423,9 +423,9 @@ def get_ai_commentary(result: dict) -> str:
         return "(Set ANTHROPIC_API_KEY to enable AI commentary)"
 
     hist_note = (
-        f"vs. mediana histórica de ${result['hist_median']:.2f} ({result['price_ratio']*100:.1f}%)"
+        f"vs. historical median of ${result['hist_median']:.2f} ({result['price_ratio']*100:.1f}%)"
         if result["hist_median"] > 0
-        else "sin historial de precios disponible"
+        else "no price history available"
     )
 
     prompt = f"""You are a sharp sales operations analyst. A new deal just came in.
@@ -475,28 +475,28 @@ def print_report(result: dict, commentary: str) -> None:
     print("\n" + "=" * 60)
     print(f"  DEAL EVALUATION — {VERDICT_ICONS.get(v, v)}")
     print("=" * 60)
-    print(f"  Producto        : {result['product']}")
-    print(f"  Cantidad        : {result['quantity']:,.0f} unidades")
-    print(f"  Precio propuesto: ${result['proposed_price']:,.2f}")
-    print(f"  Valor total     : ${result['total_value']:,.2f}")
-    print(f"  Margen bruto    : {result['margin_pct']:.1f}%")
+    print(f"  Product         : {result['product']}")
+    print(f"  Quantity        : {result['quantity']:,.0f} units")
+    print(f"  Proposed price  : ${result['proposed_price']:,.2f}")
+    print(f"  Total value     : ${result['total_value']:,.2f}")
+    print(f"  Gross margin    : {result['margin_pct']:.1f}%")
     print("-" * 60)
 
     if result["hist_median"] > 0:
-        print(f"  Mediana histórica  : ${result['hist_median']:,.2f}  "
-              f"({result['price_ratio']*100:.1f}% de mediana)")
-        print(f"  Rango histórico    : ${result['hist_min']:,.2f} – ${result['hist_max']:,.2f}")
-        print(f"  Deals comparables  : {result['n_comparable']}")
+        print(f"  Historical median  : ${result['hist_median']:,.2f}  "
+              f"({result['price_ratio']*100:.1f}% of median)")
+        print(f"  Historical range   : ${result['hist_min']:,.2f} – ${result['hist_max']:,.2f}")
+        print(f"  Comparable deals   : {result['n_comparable']}")
     else:
-        print(f"  Historial          : Sin datos para '{result['product']}' en Zoho CRM")
+        print(f"  History            : No data for '{result['product']}' in Zoho CRM")
 
     if result["alerts"]:
         print("-" * 60)
-        print("  ⚠️  ALERTAS:")
+        print("  ⚠️  ALERTS:")
         for alert in result["alerts"]:
             print(f"    • {alert}")
     print("-" * 60)
-    print(f"  Comentario AI:\n  {commentary}")
+    print(f"  AI commentary:\n  {commentary}")
     print("=" * 60 + "\n")
 
 
@@ -567,7 +567,7 @@ def append_to_log(result: dict, commentary: str, log_path: str = DEFAULT_LOG_FIL
             cell.fill = fill
 
     wb.save(log_path)
-    print(f"[log] Deal guardado en: {log_path}")
+    print(f"[log] Deal saved to: {log_path}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -576,13 +576,13 @@ def append_to_log(result: dict, commentary: str, log_path: str = DEFAULT_LOG_FIL
 
 def log_note_to_zoho(auth: ZohoAuth, result: dict, commentary: str, deal_name: str = None) -> None:
     """
-    Crea una nota en Zoho CRM asociada al deal con el veredicto.
-    Si deal_name es None, solo imprime un aviso.
+    Creates a note in Zoho CRM on the given deal with the verdict.
+    If deal_name is None, does nothing.
     """
     if not deal_name:
         return
 
-    # Buscar el deal por nombre
+    # Search for the deal by name
     search_url = f"{auth.api_base}/crm/v2/Deals/search"
     resp = requests.get(
         search_url,
@@ -591,21 +591,21 @@ def log_note_to_zoho(auth: ZohoAuth, result: dict, commentary: str, deal_name: s
         timeout=30,
     )
     if resp.status_code != 200:
-        print(f"[zoho] No se pudo buscar el deal '{deal_name}': {resp.status_code}")
+        print(f"[zoho] Could not search for deal '{deal_name}': {resp.status_code}")
         return
 
     deals = resp.json().get("data", [])
     if not deals:
-        print(f"[zoho] Deal '{deal_name}' no encontrado en Zoho CRM")
+        print(f"[zoho] Deal '{deal_name}' not found in Zoho CRM")
         return
 
     deal_id    = deals[0]["id"]
     note_body  = (
         f"[Deal Evaluator — {result['evaluated_at']}]\n"
-        f"Producto: {result['product']} | Cantidad: {result['quantity']} "
-        f"| Precio: ${result['proposed_price']:.2f}\n"
-        f"Veredicto: {result['verdict']} ({result['price_ratio']*100:.1f}% de mediana histórica)\n"
-        f"Margen estimado: {result['margin_pct']:.1f}%\n"
+        f"Product: {result['product']} | Quantity: {result['quantity']} "
+        f"| Price: ${result['proposed_price']:.2f}\n"
+        f"Verdict: {result['verdict']} ({result['price_ratio']*100:.1f}% of historical median)\n"
+        f"Estimated margin: {result['margin_pct']:.1f}%\n"
         f"AI: {commentary}"
     )
 
@@ -620,9 +620,9 @@ def log_note_to_zoho(auth: ZohoAuth, result: dict, commentary: str, deal_name: s
     }
     note_resp = requests.post(note_url, headers=auth.headers(), json=payload, timeout=30)
     if note_resp.status_code in (200, 201):
-        print(f"[zoho] Nota creada en deal '{deal_name}' (id: {deal_id})")
+        print(f"[zoho] Note created on deal '{deal_name}' (id: {deal_id})")
     else:
-        print(f"[zoho] No se pudo crear la nota: {note_resp.status_code} {note_resp.text[:200]}")
+        print(f"[zoho] Could not create note: {note_resp.status_code} {note_resp.text[:200]}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -633,10 +633,10 @@ def run_batch(batch_csv: str, history_df: pd.DataFrame, log_path: str) -> None:
     proposals = pd.read_csv(batch_csv)
     required  = {"product", "quantity", "price"}
     if not required.issubset(set(proposals.columns.str.lower())):
-        raise ValueError(f"El CSV debe tener columnas: {required}")
+        raise ValueError(f"CSV must have columns: {required}")
 
     proposals.columns = proposals.columns.str.lower()
-    print(f"\n[batch] Procesando {len(proposals)} deals desde {batch_csv}\n")
+    print(f"\n[batch] Processing {len(proposals)} deals from {batch_csv}\n")
 
     for _, row in proposals.iterrows():
         stats      = get_product_stats(history_df, row["product"])
@@ -652,31 +652,31 @@ def run_batch(batch_csv: str, history_df: pd.DataFrame, log_path: str) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Deal Evaluator — Zoho CRM edition")
-    parser.add_argument("--product",  "-p", help="Nombre del producto")
-    parser.add_argument("--qty",      "-q", type=float, help="Cantidad de unidades")
-    parser.add_argument("--price",    "-r", type=float, help="Precio unitario propuesto")
-    parser.add_argument("--batch",    "-b", help="CSV con columnas: product, quantity, price")
+    parser.add_argument("--product",  "-p", help="Product name")
+    parser.add_argument("--qty",      "-q", type=float, help="Number of units")
+    parser.add_argument("--price",    "-r", type=float, help="Proposed unit price")
+    parser.add_argument("--batch",    "-b", help="CSV with columns: product, quantity, price")
     parser.add_argument("--log",      "-l", default=DEFAULT_LOG_FILE,
-                        help=f"Excel de log de salida (default: {DEFAULT_LOG_FILE})")
+                        help=f"Output log Excel file (default: {DEFAULT_LOG_FILE})")
     parser.add_argument("--deal-name", "-n",
-                        help="Nombre exacto del deal en Zoho CRM para registrar nota de veredicto")
+                        help="Exact deal name in Zoho CRM to attach a verdict note to")
     args = parser.parse_args()
 
     for var in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN"):
         if not os.environ.get(var):
-            print(f"[error] Variable de entorno requerida no configurada: {var}")
+            print(f"[error] Required environment variable not set: {var}")
             sys.exit(1)
 
-    # Autenticar y obtener historial
+    # Authenticate and fetch history
     auth       = ZohoAuth()
     history_df = fetch_deal_history(auth)
 
-    # ── Modo batch ────────────────────────────────────────────────────────────
+    # ── Batch mode ────────────────────────────────────────────────────────────
     if args.batch:
         run_batch(args.batch, history_df, args.log)
         return
 
-    # ── Modo deal individual ──────────────────────────────────────────────────
+    # ── Single deal mode ──────────────────────────────────────────────────────
     if args.product and args.qty and args.price:
         stats      = get_product_stats(history_df, args.product)
         result     = evaluate_deal(args.product, args.qty, args.price, stats)

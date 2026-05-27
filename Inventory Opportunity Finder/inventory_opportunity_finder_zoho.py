@@ -1,36 +1,36 @@
 """
 inventory_opportunity_finder_zoho.py
 ─────────────────────────────────────────────────────────────────────────────
-Versión Zoho del analizador de oportunidades de inventario.
+Zoho Inventory edition of the inventory opportunity analyzer.
 
-En lugar de leer un Excel local, obtiene datos directamente desde
-Zoho Inventory usando OAuth 2.0 con refresh token:
-  - Items endpoint   → stock, precios, costo
-  - Sales Orders     → últimos N días para calcular velocidad de venta diaria
+Instead of reading a local Excel file, it fetches data directly from
+Zoho Inventory using OAuth 2.0 with refresh token:
+  - Items endpoint   → stock, prices, cost
+  - Sales Orders     → last N days to calculate average daily sales velocity
 
-Oportunidades detectadas:
-  🔴 OVERSTOCK      — exceso de stock, capital inmovilizado
-  🟡 STOCKOUT RISK  — stock bajo, reordenar pronto
-  🟢 REPRICE UP     — alta demanda + precio bajo = margen perdido
+Detected opportunities:
+  🔴 OVERSTOCK      — excess stock, idle capital
+  🟡 STOCKOUT RISK  — low stock, reorder soon
+  🟢 REPRICE UP     — high demand + low price = lost margin
 
-Salida:
-  1. Reporte en terminal
-  2. inventory_opportunities_zoho.xlsx — Excel con 3 hojas
-  3. (opcional) Writeback a Zoho Inventory — actualiza descripción de items no-OK
+Output:
+  1. Terminal report
+  2. inventory_opportunities_zoho.xlsx — Excel with 3 sheets
+  3. (optional) Writeback to Zoho Inventory — updates description of non-OK items
 
 Usage:
   python inventory_opportunity_finder_zoho.py
   python inventory_opportunity_finder_zoho.py --days 60 --top 10
-  python inventory_opportunity_finder_zoho.py --output reporte.xlsx
+  python inventory_opportunity_finder_zoho.py --output report.xlsx
   python inventory_opportunity_finder_zoho.py --writeback
 
-Variables de entorno requeridas:
+Required environment variables:
   ZOHO_CLIENT_ID
   ZOHO_CLIENT_SECRET
   ZOHO_REFRESH_TOKEN
-  ZOHO_ORG_ID          (ID de organización en Zoho Inventory)
+  ZOHO_ORG_ID          (Zoho Inventory organization ID)
 
-Variables opcionales:
+Optional:
   ZOHO_ACCOUNTS_URL    (default: https://accounts.zoho.com)
   ZOHO_API_BASE_URL    (default: https://www.zohoapis.com)
 
@@ -49,7 +49,6 @@ from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 
-# Carga el .env desde la raíz del proyecto (un nivel arriba de este script)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 import pandas as pd
@@ -93,8 +92,8 @@ OUTPUT_FILE = "inventory_opportunities_zoho.xlsx"
 
 class WriteLock:
     """
-    Previene que dos instancias del script ejecuten un writeback en paralelo.
-    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    Prevents two script instances from running a writeback concurrently.
+    Uses fcntl.flock (advisory lock) — released automatically if the process dies.
     """
 
     def __init__(self, path: str):
@@ -108,8 +107,8 @@ class WriteLock:
         except BlockingIOError:
             self._fh.close()
             raise SystemExit(
-                f"\n[lock] Otra instancia ya está ejecutando un writeback "
-                f"({self._path}).\nEspera que termine e intenta de nuevo."
+                f"\n[lock] Another instance is already running a writeback "
+                f"({self._path}).\nWait for it to finish and try again."
             )
         return self
 
@@ -128,7 +127,7 @@ class WriteLock:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class ZohoAuth:
-    """Gestiona el token OAuth 2.0 usando refresh token."""
+    """Manages the OAuth 2.0 access token using a refresh token."""
 
     def __init__(self):
         self.client_id     = os.environ["ZOHO_CLIENT_ID"]
@@ -181,8 +180,8 @@ class ZohoAuth:
 
 def fetch_inventory_items(auth: ZohoAuth) -> pd.DataFrame:
     """
-    Descarga todos los items de Zoho Inventory con paginación.
-    Campos obtenidos: item_id, name, category, stock, cost, price, reorder_level.
+    Downloads all items from Zoho Inventory with pagination.
+    Fields fetched: item_id, name, category, stock, cost, price, reorder_level.
     """
     print("\n" + "=" * 60)
     print("STEP 1a — FETCHING ITEMS FROM ZOHO INVENTORY")
@@ -213,7 +212,6 @@ def fetch_inventory_items(auth: ZohoAuth) -> pd.DataFrame:
                 "Last Restock Date":  item.get("last_modified_time", "")[:10] if item.get("last_modified_time") else "",
                 "Supplier Lead Time (days)": item.get("lead_time_for_purchase", 14),
                 "_item_id":           item.get("item_id", ""),
-                # Timestamp completo para optimistic locking en writeback
                 "_modified_time":     item.get("last_modified_time", ""),
             })
 
@@ -238,10 +236,10 @@ def fetch_inventory_items(auth: ZohoAuth) -> pd.DataFrame:
 
 def fetch_sales_velocity(auth: ZohoAuth, days: int) -> dict:
     """
-    Obtiene las órdenes de venta de los últimos `days` días y calcula
-    la cantidad vendida por item (para derivar avg_daily_sales).
+    Fetches sales orders from the last `days` days and calculates
+    total quantity sold per item (to derive avg_daily_sales).
 
-    Retorna: dict {item_id: avg_daily_sales}
+    Returns: dict {item_id: avg_daily_sales}
     """
     print("\n" + "=" * 60)
     print(f"STEP 1b — FETCHING SALES VELOCITY (last {days} days)")
@@ -266,7 +264,6 @@ def fetch_sales_velocity(auth: ZohoAuth, days: int) -> dict:
         if not orders:
             break
 
-        # Para cada orden, obtener el detalle con line_items
         for order in orders:
             order_id = order.get("salesorder_id", "")
             detail_resp = requests.get(
@@ -301,9 +298,9 @@ def fetch_sales_velocity(auth: ZohoAuth, days: int) -> dict:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def build_dataframe(items_df: pd.DataFrame, velocity: dict) -> pd.DataFrame:
-    """Combina items con velocidad de ventas. Items sin historial → 0.01 (evita div/0)."""
+    """Merges items with sales velocity. Items with no history → 0.01 (avoids div/0)."""
     items_df["Avg Daily Sales"] = items_df["_item_id"].map(velocity).fillna(0.01)
-    # _item_id se preserva con prefijo _ para uso en writeback; las hojas Excel lo omiten.
+    # _item_id is preserved with underscore prefix for writeback; Excel sheets skip it.
 
     for col in ("Units In Stock", "Unit Cost ($)", "Sale Price ($)",
                 "Reorder Level", "Supplier Lead Time (days)"):
@@ -451,19 +448,19 @@ def print_terminal_report(df: pd.DataFrame, top_n: int, summary: str) -> None:
     print("\n" + "=" * 65)
     print("  INVENTORY OPPORTUNITY FINDER — ZOHO EDITION")
     print("=" * 65)
-    print(f"  Total SKUs analizados      : {total}")
-    print(f"  Valor total de inventario  : ${total_val:,.0f}")
-    print(f"  Capital en riesgo (overstock): ${risk_val:,.0f}")
+    print(f"  Total SKUs analyzed        : {total}")
+    print(f"  Total inventory value      : ${total_val:,.0f}")
+    print(f"  Capital at risk (overstock): ${risk_val:,.0f}")
     print(f"\n  🔴 Overstock               : {overstock}")
-    print(f"  🟡 Riesgo de stockout      : {stockout}")
-    print(f"  🟢 Oportunidad de repricing: {reprice}")
+    print(f"  🟡 Stockout risk           : {stockout}")
+    print(f"  🟢 Reprice opportunity     : {reprice}")
     print(f"  ✅ OK                       : {ok}")
     print("-" * 65)
     print(f"  BRIEFING AI:\n  {summary}")
     print("-" * 65)
 
     opportunities = df[df["opportunity_type"] != "OK"].nlargest(top_n, "opportunity_score")
-    print(f"\n  TOP {min(top_n, len(opportunities))} OPORTUNIDADES (por score de urgencia)\n")
+    print(f"\n  TOP {min(top_n, len(opportunities))} OPPORTUNITIES (by urgency score)\n")
 
     for _, row in opportunities.iterrows():
         otype  = row["opportunity_type"]
@@ -479,12 +476,12 @@ def print_terminal_report(df: pd.DataFrame, top_n: int, summary: str) -> None:
 
         if otype == "OVERSTOCK":
             excess = int(row["Units In Stock"] - (OVERSTOCK_DAYS * row["demand_score"] * 10))
-            print(f"    → Acción: Promoción o devolución al proveedor. ~{excess} unidades excedentes.")
+            print(f"    → Action: Promotion or return to supplier. ~{excess} excess units.")
         elif otype == "STOCKOUT_RISK":
-            print(f"    → Acción: REORDENAR YA. ~{doh:.0f} días de stock restantes.")
+            print(f"    → Action: REORDER NOW. ~{doh:.0f} days of stock remaining.")
         elif otype == "REPRICE_UP":
             suggested = round(row["Sale Price ($)"] * 1.08, 2)
-            print(f"    → Acción: Probar aumento de precio a ${suggested:,.2f} (+8%)")
+            print(f"    → Action: Test price increase to ${suggested:,.2f} (+8%)")
         print()
 
     print("=" * 65 + "\n")
@@ -586,7 +583,7 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, summary: str) -> None
     ws = wb.create_sheet("Dashboard")
     s  = _styles()
 
-    ws["A1"] = "ZOHO INVENTORY — OPORTUNIDADES — DASHBOARD"
+    ws["A1"] = "ZOHO INVENTORY — OPPORTUNITIES — DASHBOARD"
     ws["A1"].font = Font(bold=True, size=14, color=COLORS["header_bg"], name="Arial")
     ws.merge_cells("A1:F1")
 
@@ -599,13 +596,13 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, summary: str) -> None
     ws.row_dimensions[4].height = 55
 
     kpis = [
-        ("Total SKUs",                   len(df)),
-        ("Valor Total Inventario",        f"${df['inventory_value'].sum():,.0f}"),
-        ("Capital en Riesgo (Overstock)", f"${df[df['opportunity_type']=='OVERSTOCK']['inventory_value'].sum():,.0f}"),
-        ("Items con Riesgo de Stockout",  (df["opportunity_type"] == "STOCKOUT_RISK").sum()),
-        ("Oportunidades de Repricing",    (df["opportunity_type"] == "REPRICE_UP").sum()),
+        ("Total SKUs",                  len(df)),
+        ("Total Inventory Value",       f"${df['inventory_value'].sum():,.0f}"),
+        ("Capital at Risk (Overstock)", f"${df[df['opportunity_type']=='OVERSTOCK']['inventory_value'].sum():,.0f}"),
+        ("Items at Stockout Risk",      (df["opportunity_type"] == "STOCKOUT_RISK").sum()),
+        ("Repricing Opportunities",     (df["opportunity_type"] == "REPRICE_UP").sum()),
     ]
-    ws["A6"] = "MÉTRICAS CLAVE"
+    ws["A6"] = "KEY METRICS"
     ws["A6"].font = Font(bold=True, size=11, name="Arial", color=COLORS["header_bg"])
 
     for i, (label, value) in enumerate(kpis, 7):
@@ -615,9 +612,9 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, summary: str) -> None
         vc.font = Font(name="Arial", size=10)
         lc.fill = vc.fill = s["d_fill"]
 
-    ws["D6"] = "POR CATEGORÍA"
+    ws["D6"] = "BY CATEGORY"
     ws["D6"].font = Font(bold=True, size=11, name="Arial", color=COLORS["header_bg"])
-    for col_letter, h in [("D", "Categoría"), ("E", "Items"), ("F", "Valor Inv. ($)")]:
+    for col_letter, h in [("D", "Category"), ("E", "Items"), ("F", "Inv. Value ($)")]:
         cell = ws[f"{col_letter}7"]
         cell.value = h; cell.font = s["h_font"]; cell.fill = s["h_fill"]
 
@@ -633,7 +630,7 @@ def _write_dashboard_sheet(wb: Workbook, df: pd.DataFrame, summary: str) -> None
         c = ws.cell(row=i, column=6, value=round(row["inv_value"], 2))
         c.font = Font(name="Arial", size=10); c.number_format = "$#,##0.00"
 
-    ws["A14"] = "BREAKDOWN POR TIPO"
+    ws["A14"] = "BREAKDOWN BY TYPE"
     ws["A14"].font = Font(bold=True, size=11, name="Arial", color=COLORS["header_bg"])
 
     opp_counts = df["opportunity_type"].value_counts()
@@ -678,13 +675,13 @@ def _write_raw_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
 
 def write_excel_output(df: pd.DataFrame, summary: str, path: str) -> None:
-    print(f"\n[info] Escribiendo Excel...")
+    print(f"\n[info] Writing Excel output...")
     wb = Workbook()
     _write_opportunities_sheet(wb, df)
     _write_dashboard_sheet(wb, df, summary)
     _write_raw_sheet(wb, df)
     wb.save(path)
-    print(f"[info] Guardado: {path}")
+    print(f"[info] Saved: {path}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -692,16 +689,16 @@ def write_excel_output(df: pd.DataFrame, summary: str, path: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 _ACTION_MESSAGES = {
-    "OVERSTOCK":     "Promoción o devolución al proveedor.",
-    "STOCKOUT_RISK": "REORDENAR YA — stock insuficiente para el lead time.",
-    "REPRICE_UP":    "Probar aumento de precio (+8%).",
+    "OVERSTOCK":     "Run a promotion or return to supplier.",
+    "STOCKOUT_RISK": "REORDER NOW — stock insufficient for lead time.",
+    "REPRICE_UP":    "Test price increase (+8%).",
 }
 
 
 def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
     """
-    Para cada item con oportunidad detectada (no-OK), actualiza su campo
-    `description` en Zoho Inventory con el tipo, score y acción recomendada.
+    For each non-OK item, updates its `description` field in Zoho Inventory
+    with the opportunity type, score, and recommended action.
 
     Endpoint: PUT /inventory/v1/items/{item_id}?organization_id=...
     Body:     {"description": "..."}
@@ -711,12 +708,12 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
     print("=" * 60)
 
     if "_item_id" not in df.columns:
-        print("  [error] _item_id no encontrado. Asegúrate de no haberlo eliminado del DataFrame.")
+        print("  [error] _item_id column not found. Make sure it was not dropped from the DataFrame.")
         return
 
     df_action = df[df["opportunity_type"] != "OK"].copy()
     if df_action.empty:
-        print("  Sin oportunidades detectadas — writeback omitido.")
+        print("  No opportunities detected — writeback skipped.")
         return
 
     today         = datetime.now().strftime("%Y-%m-%d")
@@ -745,11 +742,11 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
             if chk.status_code == 200:
                 current_mt = chk.json().get("item", {}).get("last_modified_time", "")
                 if current_mt and current_mt != stored_mt:
-                    print(f"  ⚠️  {name[:35]:<35}  Conflicto: modificado externamente — saltando.")
+                    print(f"  ⚠️  {name[:35]:<35}  Conflict: modified externally — skipping.")
                     total_skipped += 1
                     continue
 
-        description = f"[ANÁLISIS {today} | {otype} | Score {score:.1f}] {action}"
+        description = f"[ANALYSIS {today} | {otype} | Score {score:.1f}] {action}"
 
         resp = requests.put(
             f"{auth.api_base}/inventory/v1/items/{item_id}",
@@ -767,8 +764,8 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
             total_err += 1
 
     print("-" * 60)
-    print(f"  Writeback complete — ✅ {total_ok} actualizados  "
-          f"⚠️  {total_skipped} conflictos  ❌ {total_err} errores")
+    print(f"  Writeback complete — ✅ {total_ok} updated  "
+          f"⚠️  {total_skipped} conflicts  ❌ {total_err} errors")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -777,42 +774,33 @@ def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Inventory Opportunity Finder — Zoho Inventory")
-    parser.add_argument("--output",    "-o", default=OUTPUT_FILE, help="Archivo Excel de salida")
+    parser.add_argument("--output",    "-o", default=OUTPUT_FILE, help="Output Excel file path")
     parser.add_argument("--top",       "-t", type=int, default=8,
-                        help="Top N oportunidades a mostrar (default: 8)")
+                        help="Top N opportunities to display (default: 8)")
     parser.add_argument("--days",      "-d", type=int, default=90,
-                        help="Días de historial de ventas para calcular velocidad (default: 90)")
+                        help="Days of sales history to calculate velocity (default: 90)")
     parser.add_argument("--writeback", "-w", action="store_true",
-                        help="Actualizar descripción de items con oportunidades en Zoho Inventory")
+                        help="Update description of opportunity items in Zoho Inventory")
     args = parser.parse_args()
 
     for var in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN", "ZOHO_ORG_ID"):
         if not os.environ.get(var):
-            print(f"[error] Variable de entorno requerida no configurada: {var}")
+            print(f"[error] Required environment variable not set: {var}")
             sys.exit(1)
 
     auth = ZohoAuth()
 
-    # Obtener items
-    items_df = fetch_inventory_items(auth)
-
-    # Obtener velocidad de ventas
-    velocity = fetch_sales_velocity(auth, days=args.days)
-
-    # Combinar y calcular métricas
+    items_df    = fetch_inventory_items(auth)
+    velocity    = fetch_sales_velocity(auth, days=args.days)
     df_combined = build_dataframe(items_df, velocity)
     df_analyzed = calculate_metrics(df_combined)
 
-    # AI summary
-    print("[info] Generando resumen ejecutivo con IA...")
+    print("[info] Generating AI executive summary...")
     summary = get_ai_summary(df_analyzed)
 
-    # Terminal report
     print_terminal_report(df_analyzed, args.top, summary)
-
-    # Excel output
     write_excel_output(df_analyzed, summary, args.output)
-    print(f"\n[done] {args.output} listo.\n")
+    print(f"\n[done] {args.output} ready.\n")
 
     if args.writeback:
         lock_path = str(Path(__file__).parent / ".inventory_finder_zoho.lock")
@@ -820,8 +808,8 @@ def main():
             writeback_to_zoho_inventory(auth, df_analyzed)
     else:
         n_action = (df_analyzed["opportunity_type"] != "OK").sum()
-        print(f"[info] Writeback omitido. "
-              f"Usa --writeback para etiquetar {n_action} items con oportunidades en Zoho Inventory.\n")
+        print(f"[info] Writeback skipped. "
+              f"Use --writeback to tag {n_action} opportunity items in Zoho Inventory.\n")
 
 
 if __name__ == "__main__":

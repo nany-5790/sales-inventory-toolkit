@@ -1,31 +1,31 @@
 """
 vendor_data_normalizer_zoho.py
 ─────────────────────────────────────────────────────────────────────────────
-Versión Zoho del normalizador de datos de vendedores.
+Zoho CRM edition of the vendor data normalizer.
 
-En lugar de leer un Excel/CSV local, obtiene registros directamente desde
-Zoho CRM (módulo Accounts por defecto, configurable) usando OAuth 2.0 con
-refresh token.
+Instead of reading a local Excel/CSV, fetches records directly from
+Zoho CRM (Accounts module by default, configurable) using OAuth 2.0
+with a refresh token.
 
-Flujo:
-  1. Autentica contra Zoho CRM con refresh token
-  2. Descarga todos los registros del módulo indicado (paginado)
-  3. Detecta tipos de columna con Claude API
-  4. Aplica pipeline de limpieza y normalización
-  5. Genera Excel con 3 hojas: Clean Data / Dashboard / Issues Log
+Flow:
+  1. Authenticate against Zoho CRM with refresh token
+  2. Download all records from the specified module (paginated)
+  3. Detect column types with the Claude API
+  4. Apply cleaning and normalization pipeline
+  5. Generate Excel with 3 sheets: Clean Data / Dashboard / Issues Log
 
 Usage:
   python vendor_data_normalizer_zoho.py
   python vendor_data_normalizer_zoho.py --module Contacts
-  python vendor_data_normalizer_zoho.py --module Accounts --output resultado.xlsx
+  python vendor_data_normalizer_zoho.py --module Accounts --output result.xlsx
   python vendor_data_normalizer_zoho.py --fields "Account_Name,Phone,Email,Billing_State,Industry"
 
-Variables de entorno requeridas:
+Required environment variables:
   ZOHO_CLIENT_ID
   ZOHO_CLIENT_SECRET
   ZOHO_REFRESH_TOKEN
 
-Variables opcionales:
+Optional:
   ZOHO_ACCOUNTS_URL   (default: https://accounts.zoho.com)
   ZOHO_API_BASE_URL   (default: https://www.zohoapis.com)
 
@@ -51,7 +51,7 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
-# Carga el .env desde la raíz del proyecto (un nivel arriba de este script)
+# Load .env from the project root (one level above this script)
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 
@@ -74,7 +74,7 @@ DATE_FORMATS = [
     "%m-%d-%Y", "%Y%m%d",
 ]
 
-# Campos por defecto para cada módulo CRM
+# Default fields per CRM module
 DEFAULT_FIELDS = {
     "Accounts": [
         "Account_Name", "Phone", "Email", "Billing_Street",
@@ -101,8 +101,8 @@ DEFAULT_FIELDS = {
 
 class WriteLock:
     """
-    Previene que dos instancias del script ejecuten un writeback en paralelo.
-    Usa fcntl.flock (advisory lock) — se libera automáticamente si el proceso muere.
+    Prevents two script instances from running a writeback in parallel.
+    Uses fcntl.flock (advisory lock) — released automatically if the process dies.
     """
 
     def __init__(self, path: str):
@@ -116,8 +116,8 @@ class WriteLock:
         except BlockingIOError:
             self._fh.close()
             raise SystemExit(
-                f"\n[lock] Otra instancia ya está ejecutando un writeback "
-                f"({self._path}).\nEspera que termine e intenta de nuevo."
+                f"\n[lock] Another instance is already running a writeback "
+                f"({self._path}).\nWait for it to finish and try again."
             )
         return self
 
@@ -136,7 +136,7 @@ class WriteLock:
 # ─────────────────────────────────────────────────────────────────────────────
 
 class ZohoAuth:
-    """Gestiona el token de acceso OAuth 2.0 usando refresh token."""
+    """Manages the OAuth 2.0 access token using a refresh token."""
 
     def __init__(self):
         self.client_id = os.environ["ZOHO_CLIENT_ID"]
@@ -184,14 +184,14 @@ class ZohoAuth:
 
 def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.DataFrame:
     """
-    Descarga todos los registros del módulo CRM indicado, paginando
-    de a 200 registros hasta agotar los resultados.
+    Downloads all records from the specified CRM module, paginating
+    200 records at a time until exhausted.
     """
     print("\n" + "=" * 60)
     print(f"STEP 1 — FETCHING FROM ZOHO CRM ({module})")
     print("=" * 60)
 
-    # Modified_Time siempre se necesita para el optimistic locking del writeback
+    # Modified_Time is always needed for optimistic locking during writeback
     if "Modified_Time" not in fields:
         fields = fields + ["Modified_Time"]
 
@@ -226,12 +226,12 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
     if not all_records:
         raise ValueError(f"No records found in module '{module}'.")
 
-    # Normalizar: aplanar campos anidados (ej. Owner.name)
+    # Flatten nested fields (e.g. Owner.name)
     flat_records = []
     for rec in all_records:
-        # Forzar id a string ANTES de cualquier procesamiento para evitar que
-        # pandas lo convierta a float64 y pierda dígitos por notación científica.
-        # Zoho IDs son enteros de 19 dígitos — float64 solo tiene 15-16 de precisión.
+        # Force id to string BEFORE any processing to prevent pandas from
+        # converting it to float64 and losing digits via scientific notation.
+        # Zoho IDs are 19-digit integers — float64 only has 15-16 digits of precision.
         if "id" in rec:
             rec["id"] = str(rec["id"])
         flat = {}
@@ -243,13 +243,12 @@ def fetch_crm_records(auth: ZohoAuth, module: str, fields: list[str]) -> pd.Data
         flat_records.append(flat)
 
     df = pd.DataFrame(flat_records)
-    # Preservar el id interno de Zoho como _zoho_id para el writeback,
-    # sin exponerlo como columna de datos al usuario.
+    # Keep Zoho's internal id as _zoho_id for writeback without exposing it as a data column.
     if "id" in df.columns:
         df["_zoho_id"] = df["id"]
         if "id" not in [f.lower() for f in fields]:
             df = df.drop(columns=["id"], errors="ignore")
-    # _modified_time se usa en el writeback para detectar conflictos concurrentes
+    # _modified_time is used during writeback to detect concurrent modifications.
     if "Modified_Time" in df.columns:
         df["_modified_time"] = df["Modified_Time"]
 
@@ -278,7 +277,7 @@ def audit(df: pd.DataFrame) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def detect_column_types(headers: list[str], sample_rows: list[list]) -> dict:
-    """Pide a Claude que clasifique las columnas en tipos semánticos."""
+    """Asks Claude to classify each column into a semantic type."""
     print("\n" + "=" * 60)
     print("STEP 3 — COLUMN TYPE DETECTION (Claude API)")
     print("=" * 60)
@@ -359,7 +358,7 @@ def parse_date(val):
     if pd.isna(val) or str(val).strip() in ("", "NaT", "None", "nan"):
         return pd.NA
     s = str(val).strip()
-    # Zoho CRM devuelve timestamps ISO: "2024-01-15T10:30:00+05:30"
+    # Zoho CRM returns ISO timestamps: "2024-01-15T10:30:00+05:30"
     if "T" in s:
         try:
             return pd.to_datetime(s, utc=True).tz_localize(None)
@@ -406,20 +405,20 @@ def normalize_phone(val) -> str:
 def build_qa_flags(row: pd.Series, cols: dict) -> str:
     flags = []
 
-    # ── Texto: revisar TODAS las columnas, no solo la primera ─────────────────
+    # ── Text: check ALL columns, not just the first ───────────────────────────
     for col in cols.get("text", []):
         val = row.get(col)
         if pd.isna(val) or str(val).strip() in ("", "None", "Nan"):
             slug = col.lower().replace(" ", "_")
             flags.append(f"missing_{slug}")
 
-    # ── Fecha ─────────────────────────────────────────────────────────────────
+    # ── Date ──────────────────────────────────────────────────────────────────
     for col in cols.get("date", []):
         if pd.isna(row.get(col)):
             flags.append("invalid_date")
             break
 
-    # ── Precio ────────────────────────────────────────────────────────────────
+    # ── Price ─────────────────────────────────────────────────────────────────
     for col in cols.get("price", []):
         if pd.isna(row.get(col)):
             flags.append("invalid_price")
@@ -433,14 +432,14 @@ def build_qa_flags(row: pd.Series, cols: dict) -> str:
         elif str(email_val).startswith("INVALID"):
             flags.append("invalid_email")
 
-    # ── Teléfono: marcar vacíos ────────────────────────────────────────────────
+    # ── Phone: flag empty values ──────────────────────────────────────────────
     for col in cols.get("phone", []):
         val = row.get(col)
         if pd.isna(val) or str(val).strip() == "":
             slug = col.lower().replace(" ", "_")
             flags.append(f"missing_{slug}")
 
-    # ── Categoría: marcar campos de ubicación/estado vacíos ───────────────────
+    # ── Category: flag empty location/state fields ────────────────────────────
     location_keywords = ("state", "country", "region", "city", "estado", "pais", "ciudad")
     for col in cols.get("category", []):
         if any(kw in col.lower() for kw in location_keywords):
@@ -449,7 +448,7 @@ def build_qa_flags(row: pd.Series, cols: dict) -> str:
                 slug = col.lower().replace(" ", "_")
                 flags.append(f"missing_{slug}")
 
-    # ── Cantidad ──────────────────────────────────────────────────────────────
+    # ── Quantity ──────────────────────────────────────────────────────────────
     for col in cols.get("quantity", []):
         if pd.isna(row.get(col)):
             flags.append("missing_quantity")
@@ -477,7 +476,7 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
     df = df_raw.drop(columns=cols_to_drop, errors="ignore").copy()
     print(f"  Dropped {len(cols_to_drop)} duplicate columns: {drop_cols}")
 
-    # _zoho_id nunca entra en resolved — es solo para writeback
+    # _zoho_id never enters resolved — it is only used for writeback
     actual_cols = {c.strip(): c for c in df.columns if c != "_zoho_id"}
     resolved = {}
     for dtype, cols in col_map.items():
@@ -514,7 +513,7 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
         if col not in df.columns:
             continue
         if col in _NO_TITLE_CASE:
-            # Abreviaciones y códigos: solo strip + uppercase (MD, CA, US...)
+            # Abbreviations and codes: strip + uppercase only (MD, CA, US...)
             df[col] = (
                 df[col].astype(str).str.strip().str.upper()
                 .replace({"NONE": pd.NA, "NAN": pd.NA, "": pd.NA})
@@ -530,8 +529,7 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
         missing_mask = df[col].isna()
         if missing_mask.any():
             df.loc[missing_mask, col] = range(9000, 9000 + missing_mask.sum())
-            print(
-                f"  Filled {missing_mask.sum()} missing IDs with placeholders")
+            print(f"  Filled {missing_mask.sum()} missing IDs with placeholders")
 
     price_cols = resolved.get("price", [])
     qty_cols = resolved.get("quantity", [])
@@ -553,25 +551,25 @@ def run_pipeline(df_raw: pd.DataFrame, col_map: dict):
 # STEP 5b — WRITEBACK TO ZOHO CRM
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Campos que Zoho no permite actualizar vía API (read-only o lookups complejos)
+# Fields that Zoho does not allow updating via API (read-only or complex lookups)
 _NON_WRITABLE = {
     "_zoho_id", "id", "qa_flags", "total_calculated",
     "Created_Time", "Modified_Time", "Last_Activity_Time",
     "Last_Enriched_Time__s", "Unsubscribed_Time",
-    "Full_Name",      # calculado por Zoho (First_Name + Last_Name), no writable
-    "Owner",          # lookup — necesita formato {"id": "..."}, se omite
+    "Full_Name",      # computed by Zoho (First_Name + Last_Name), not writable
+    "Owner",          # lookup — requires {"id": "..."} format, skipped
     "Record_Image",
 }
 
-# Campos lookup que Zoho acepta como {"name": "<valor>"} en lugar de string plano.
-# Si el valor es un string, se envuelve automáticamente en el formato correcto.
+# Lookup fields that Zoho accepts as {"name": "<value>"} instead of a plain string.
+# String values are automatically wrapped into the correct format.
 _LOOKUP_NAME_FIELDS = {
     "Account_Name",   # Contacts → Accounts
     "Contact_Name",   # Deals → Contacts
     "Campaign_Source", # Leads/Contacts → Campaigns
 }
 
-# Columnas cuyo valor NO debe aplicar Title Case (abreviaciones, códigos, etc.)
+# Columns that must NOT have Title Case applied (abbreviations, codes, etc.)
 _NO_TITLE_CASE = {
     "Mailing_State", "Billing_State", "Other_State",
     "Mailing_Country", "Billing_Country", "Other_Country",
@@ -581,17 +579,17 @@ _NO_TITLE_CASE = {
 
 def _serialize_value(val, col: str, resolved: dict):
     """
-    Convierte un valor limpio al formato que acepta la API de Zoho CRM.
-    - Fechas → string ISO "YYYY-MM-DD"
-    - Nulos / vacíos → None  (Zoho acepta null para limpiar el campo)
-    - Números → float/int sin comillas
-    - Lookups conocidos → {"name": "<valor>"}
-    - Resto → string
+    Converts a cleaned value to the format accepted by the Zoho CRM API.
+    - Dates     → ISO string "YYYY-MM-DD"
+    - Null/empty → None  (Zoho accepts null to clear a field)
+    - Numbers   → float/int without quotes
+    - Known lookups → {"name": "<value>"}
+    - Everything else → string
     """
     if pd.isna(val) or val == "" or val is None:
         return None
 
-    # Fechas
+    # Dates
     if col in resolved.get("date", []):
         try:
             if hasattr(val, "strftime"):
@@ -600,14 +598,14 @@ def _serialize_value(val, col: str, resolved: dict):
         except Exception:
             return None
 
-    # Precios / cantidades → número
+    # Prices / quantities → number
     if col in resolved.get("price", []) + resolved.get("quantity", []):
         try:
             return float(val)
         except (ValueError, TypeError):
             return None
 
-    # Campos lookup que Zoho requiere en formato {"name": "..."}
+    # Lookup fields that Zoho requires in {"name": "..."} format
     if col in _LOOKUP_NAME_FIELDS:
         str_val = str(val).strip()
         if str_val:
@@ -625,45 +623,44 @@ def writeback_to_zoho(
     batch_size: int = 100,
 ) -> None:
     """
-    Actualiza en Zoho CRM todos los registros con qa_flags == 'OK'.
-    Solo escribe los campos que fueron limpiados; omite los read-only.
+    Updates all records in Zoho CRM. Only writes fields that have a value;
+    read-only fields are skipped.
 
     Endpoint: PUT /crm/v2/{module}
-    Body:     {"data": [{id, field: value, ...}, ...]}   — máx 100 por llamada
+    Body:     {"data": [{id, field: value, ...}, ...]}   — max 100 per call
     """
     print("\n" + "=" * 60)
     print(f"STEP 5b — WRITEBACK TO ZOHO CRM ({module})")
     print("=" * 60)
 
     if "_zoho_id" not in df_clean.columns:
-        print("  [error] No se encontró _zoho_id. "
-              "Asegúrate de que el fetch incluyó el campo id.")
+        print("  [error] _zoho_id not found. Make sure the fetch included the id field.")
         return
 
-    # Escribir TODOS los registros (no solo OK) — cada registro solo incluye
-    # los campos que tienen valor. Así un contacto con email faltante igual
-    # actualiza su Account_Name, Phone, etc. en Zoho.
+    # Write ALL records (not just OK) — each record only includes fields that
+    # have a value, so a contact with a missing email still updates its
+    # Account_Name, Phone, etc. in Zoho.
     write_df = df_clean.copy()
     if write_df.empty:
-        print("  No hay registros para actualizar.")
+        print("  No records to update.")
         return
 
     n_ok      = (write_df["qa_flags"] == "OK").sum()
     n_flagged = len(write_df) - n_ok
-    print(f"  Registros a actualizar    : {len(write_df)}  "
-          f"({n_ok} OK + {n_flagged} parciales con campos disponibles)")
+    print(f"  Records to update         : {len(write_df)}  "
+          f"({n_ok} OK + {n_flagged} partial with available fields)")
     print(f"  Batch size                : {batch_size}")
 
-    # Columnas que efectivamente se pueden escribir
+    # Only columns that can actually be written
     writable_cols = [
         c for c in write_df.columns
         if c not in _NON_WRITABLE
         and not c.startswith("_")
     ]
 
-    print(f"\n  [debug] Columnas en DataFrame    : {list(write_df.columns)}")
-    print(f"  [debug] Columnas writable        : {writable_cols}")
-    print(f"  [debug] _zoho_id muestra         : {write_df['_zoho_id'].iloc[0] if '_zoho_id' in write_df.columns else 'MISSING'}")
+    print(f"\n  [debug] DataFrame columns        : {list(write_df.columns)}")
+    print(f"  [debug] Writable columns         : {writable_cols}")
+    print(f"  [debug] _zoho_id sample          : {write_df['_zoho_id'].iloc[0] if '_zoho_id' in write_df.columns else 'MISSING'}")
 
     total_ok = 0
     total_err = 0
@@ -671,7 +668,7 @@ def writeback_to_zoho(
                for i in range(0, len(write_df), batch_size)]
 
     for batch_num, batch in enumerate(batches, 1):
-        # Pre-flight: verificar Modified_Time para detectar modificaciones concurrentes
+        # Pre-flight: check Modified_Time to detect concurrent modifications
         current_times: dict[str, str] = {}
         if "_modified_time" in write_df.columns:
             ids_param = ",".join(str(r["_zoho_id"]) for _, r in batch.iterrows())
@@ -693,7 +690,7 @@ def writeback_to_zoho(
             stored  = str(row.get("_modified_time") or "")
             current = current_times.get(rec_id, "")
             if current_times and stored and current and current != stored:
-                print(f"  ⚠️  Conflicto id={rec_id}: modificado externamente — saltando.")
+                print(f"  ⚠️  Conflict id={rec_id}: modified externally — skipping.")
                 skipped_conflict += 1
                 total_err += 1
                 continue
@@ -705,29 +702,29 @@ def writeback_to_zoho(
             payload_records.append(record)
 
         if skipped_conflict:
-            print(f"  [concurrency] {skipped_conflict} registros saltados por conflicto en batch {batch_num}.")
+            print(f"  [concurrency] {skipped_conflict} records skipped due to conflict in batch {batch_num}.")
         if not payload_records:
-            print(f"  Batch {batch_num}: sin registros para actualizar.")
+            print(f"  Batch {batch_num}: no records to update.")
             continue
 
-        # Mostrar todos los payloads para diagnóstico
+        # Show all payloads for diagnostics
         print(f"\n  [debug] Payloads batch {batch_num}:")
         for pr in payload_records:
             fields_str = ", ".join(
                 f"{k}={repr(v)}" for k, v in pr.items() if k != "id"
             )
-            print(f"    id={pr['id']}  →  {fields_str if fields_str else '(sin campos)'}")
+            print(f"    id={pr['id']}  →  {fields_str if fields_str else '(no fields)'}")
 
         resp = requests.put(
             f"{auth.api_base}/crm/v2/{module}",
             headers={**auth.headers(), "Content-Type": "application/json"},
-            # trigger=[] → salta workflows y aprobaciones; sin esto Zoho puede
-            # poner el registro en "pending review" y no reflejarlo en la UI.
+            # trigger=[] → skips workflows and approvals; without this Zoho may
+            # place the record in "pending review" and not reflect it in the UI.
             json={"data": payload_records, "trigger": []},
             timeout=60,
         )
 
-        if resp.status_code not in (200, 201, 202, 207):  # 207 = Multi-Status (batch parcial)
+        if resp.status_code not in (200, 201, 202, 207):  # 207 = Multi-Status (partial batch)
             print(f"\n  [debug] Zoho response HTTP {resp.status_code}:")
             print(f"    {resp.text[:400]}")
             total_err += len(payload_records)
@@ -735,7 +732,7 @@ def writeback_to_zoho(
 
         results = resp.json().get("data", [])
 
-        # Mostrar resultado individual de cada registro
+        # Show individual result per record
         print(f"\n  [debug] Zoho response HTTP {resp.status_code} — batch {batch_num}:")
         for i, r in enumerate(results):
             rec_id  = r.get("details", {}).get("id", "?")
@@ -756,11 +753,11 @@ def writeback_to_zoho(
     print("-" * 60)
     print(f"  Writeback complete — ✅ {total_ok} updated  ❌ {total_err} errors")
 
-    # Mostrar registros que se actualizaron parcialmente (siguen teniendo flags)
+    # Show records updated partially (still have QA flags)
     partial_df = write_df[write_df["qa_flags"] != "OK"]
     if not partial_df.empty:
-        print(f"\n  ⚠  {len(partial_df)} registro(s) actualizados parcialmente "
-              f"— faltan datos en Zoho:")
+        print(f"\n  ⚠  {len(partial_df)} record(s) partially updated "
+              f"— missing data in Zoho:")
         name_col = next(
             (c for c in ("Full_Name", "Name", "Account_Name", "Last_Name")
              if c in partial_df.columns),
@@ -802,7 +799,7 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
         data_cols.extend(resolved.get(dtype, []))
     data_cols.append("qa_flags")
 
-    # Zoho_Id siempre como primera columna — necesario para --from-excel
+    # Zoho_Id always first — required for --from-excel mode
     has_zoho_id = "_zoho_id" in df.columns
     all_cols    = (["_zoho_id"] if has_zoho_id else []) + data_cols
     display_hdr = (["Zoho_Id"] if has_zoho_id else []) + \
@@ -835,8 +832,8 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
                 except Exception:
                     pass
 
-            # Zoho IDs tienen 19 dígitos — Excel los redondea a notación científica
-            # si se guardan como número. Forzar a string con prefijo de apóstrofe.
+            # Zoho IDs are 19 digits — Excel rounds them to scientific notation
+            # if stored as numbers. Force to string.
             if col == "_zoho_id" and val != "":
                 val = str(val)
 
@@ -844,7 +841,7 @@ def _write_clean_sheet(wb: Workbook, df: pd.DataFrame, resolved: dict) -> None:
             cell.font   = s["d_font"]
             cell.border = s["border"]
             if col == "_zoho_id" and val != "":
-                # Marcar la celda como texto para que Excel no la reformatee
+                # Mark cell as text so Excel does not reformat it
                 cell.number_format = "@"
             elif col in resolved.get("price", []) or col == "total_calculated":
                 cell.number_format = "$#,##0.00"
@@ -922,7 +919,7 @@ def _write_issues_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
     for i, (_, row) in enumerate(issues.iterrows(), 2):
         flags = str(row["qa_flags"])
-        # Determinar acción sugerida según el tipo de problema más grave
+        # Determine suggested action based on the most severe issue type
         if "invalid_email" in flags:
             action = "Fix email format"
         elif "missing_email" in flags:
@@ -956,8 +953,8 @@ def _write_issues_sheet(wb: Workbook, df: pd.DataFrame) -> None:
 
 def _infer_resolved_from_columns(cols: list[str]) -> dict:
     """
-    Infiere tipos de columna a partir de nombres de campo de Zoho CRM.
-    Usado en --from-excel para reconstruir `resolved` sin llamar a Claude.
+    Infers column types from Zoho CRM field names.
+    Used in --from-excel mode to rebuild `resolved` without calling Claude.
     """
     resolved = {t: [] for t in
                 ["text", "email", "phone", "date", "price", "quantity", "category", "id"]}
@@ -998,12 +995,11 @@ def _infer_resolved_from_columns(cols: list[str]) -> dict:
 
 def load_from_excel(path: str) -> tuple[pd.DataFrame, dict]:
     """
-    Lee el Excel editado por el usuario (hoja 'Clean Data'),
-    reconstruye los tipos de columna, y re-evalúa los QA flags
-    con los datos que el usuario completó manualmente.
+    Reads the user-edited Excel (sheet 'Clean Data'), rebuilds column types,
+    and re-evaluates QA flags against manually completed data.
 
-    Requiere que el Excel tenga la columna 'Zoho_Id' (generada
-    automáticamente desde la versión actual del script).
+    Requires the Excel to have a 'Zoho_Id' column (generated automatically
+    by the current version of this script).
     """
     print("\n" + "=" * 60)
     print(f"LOADING FROM EXCEL: {path}")
@@ -1012,22 +1008,22 @@ def load_from_excel(path: str) -> tuple[pd.DataFrame, dict]:
     df = pd.read_excel(path, sheet_name="Clean Data", dtype=str)
     df.columns = [str(c).strip() for c in df.columns]
 
-    # ── Convertir headers de formato display → nombres de campo de Zoho API ──
-    # El Excel guarda "Full Name", "Account Name", "Qa Flags", etc.
-    # Zoho API espera "Full_Name", "Account_Name", "qa_flags", etc.
+    # ── Convert display headers → Zoho API field names ───────────────────────
+    # Excel stores "Full Name", "Account Name", "Qa Flags", etc.
+    # Zoho API expects "Full_Name", "Account_Name", "qa_flags", etc.
     rename_map = {}
     for col in df.columns:
         zoho_name = col.replace(" ", "_")
-        # qa_flags puede venir como "Qa_Flags" o "Qa Flags" → normalizar a minúscula
+        # qa_flags may come as "Qa_Flags" or "Qa Flags" → normalize to lowercase
         if zoho_name.lower() in ("qa_flags", "qa flags"):
             zoho_name = "_qa_flags_excel"   # columna temporal; se descarta abajo
         rename_map[col] = zoho_name
     df = df.rename(columns=rename_map)
 
-    # ── Deduplicar columnas tras el rename (keep first occurrence) ────────────
-    # Si el Excel fue generado con una versión antigua que escribía _zoho_id como
-    # columna de datos, pueden quedar dos columnas con el mismo nombre tras el
-    # strip+rename (ej. "Zoho_Id" y " Zoho Id" → ambas "Zoho_Id").
+    # ── Deduplicate columns after rename (keep first occurrence) ─────────────
+    # If the Excel was generated by an old version that wrote _zoho_id as a data
+    # column, two columns may share the same name after strip+rename
+    # (e.g. "Zoho_Id" and " Zoho Id" both become "Zoho_Id").
     seen: dict = {}
     dedup_cols = []
     for col in df.columns:
@@ -1036,39 +1032,39 @@ def load_from_excel(path: str) -> tuple[pd.DataFrame, dict]:
             dedup_cols.append(col)
     df = df[dedup_cols]
 
-    # ── Recuperar _zoho_id ────────────────────────────────────────────────────
+    # ── Recover _zoho_id ─────────────────────────────────────────────────────
     zoho_id_col = next((c for c in df.columns
                         if c.lower() in ("zoho_id", "_zoho_id")), None)
     if zoho_id_col is None:
         raise ValueError(
-            "El Excel no tiene columna 'Zoho_Id'.\n"
-            "Genera el Excel primero con la versión actual del script "
-            "para que incluya esa columna."
+            "Excel is missing the 'Zoho_Id' column.\n"
+            "Generate the Excel first with the current version of this script "
+            "so it includes that column."
         )
 
     df["_zoho_id"] = df[zoho_id_col].astype(str).str.strip()
-    # Eliminar la columna de ID de display y la de qa_flags del Excel
+    # Drop the display ID column and the Excel qa_flags column
     df = df.drop(columns=[zoho_id_col, "_qa_flags_excel"], errors="ignore")
 
-    # Reemplazar celdas vacías por pd.NA
+    # Replace empty cells with pd.NA
     df = df.replace({"": pd.NA, "nan": pd.NA, "NaN": pd.NA, "None": pd.NA})
 
-    print(f"  Registros cargados : {len(df)}")
-    print(f"  Columnas           : {[c for c in df.columns if not c.startswith('_')]}")
+    print(f"  Records loaded     : {len(df)}")
+    print(f"  Columns            : {[c for c in df.columns if not c.startswith('_')]}")
 
-    # Reconstruir resolved sin llamar a Claude
+    # Rebuild resolved without calling Claude
     resolved = _infer_resolved_from_columns(df.columns.tolist())
-    print(f"  Tipos detectados   :")
+    print(f"  Detected types     :")
     for dtype, cols in resolved.items():
         if cols:
             print(f"    {dtype:<12}: {cols}")
 
-    # Re-evaluar QA flags con los datos actuales (el usuario pudo haber completado campos)
+    # Re-evaluate QA flags with current data (user may have filled in missing fields)
     df["qa_flags"] = df.apply(lambda row: build_qa_flags(row, resolved), axis=1)
 
     ok      = (df["qa_flags"] == "OK").sum()
     flagged = len(df) - ok
-    print(f"\n  QA re-evaluado     : {ok} OK / {flagged} flagged")
+    print(f"\n  QA re-evaluated    : {ok} OK / {flagged} flagged")
 
     return df, resolved
 
@@ -1118,22 +1114,22 @@ def main():
     parser = argparse.ArgumentParser(
         description="Vendor Data Normalizer — Zoho CRM edition")
     parser.add_argument("--module",     "-m", default="Accounts",
-                        help="Módulo Zoho CRM: Accounts | Contacts | Leads (default: Accounts)")
+                        help="Zoho CRM module: Accounts | Contacts | Leads (default: Accounts)")
     parser.add_argument("--fields",     "-f",
-                        help="Campos separados por coma (sobreescribe los defaults del módulo)")
+                        help="Comma-separated fields (overrides module defaults)")
     parser.add_argument("--output",     "-o",
-                        help="Archivo Excel de salida (default: zoho_<module>_clean.xlsx)")
+                        help="Output Excel file (default: zoho_<module>_clean.xlsx)")
     parser.add_argument("--writeback",  "-w", action="store_true",
-                        help="Actualizar registros OK en Zoho CRM con los datos limpios")
+                        help="Push cleaned data back to Zoho CRM for OK records")
     parser.add_argument("--from-excel", "-e",
-                        help="Ruta al Excel editado manualmente para hacer writeback "
-                             "sin re-fetchear desde Zoho")
+                        help="Path to a manually edited Excel to writeback "
+                             "without re-fetching from Zoho")
     args = parser.parse_args()
 
-    # Validar variables de entorno
+    # Validate environment variables
     for var in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN"):
         if not os.environ.get(var):
-            print(f"[error] Variable de entorno requerida no configurada: {var}")
+            print(f"[error] Required environment variable not set: {var}")
             sys.exit(1)
 
     module = args.module
@@ -1173,9 +1169,9 @@ def main():
             writeback_to_zoho(auth, df_clean, resolved, module)
     else:
         ok_count = (df_clean["qa_flags"] == "OK").sum()
-        print(f"[info] Writeback omitido. "
-              f"Usa --writeback para actualizar {ok_count} registros OK en Zoho CRM.\n"
-              f"[info] Para completar datos manualmente: edita el Excel y corre:\n"
+        print(f"[info] Writeback skipped. "
+              f"Use --writeback to push {ok_count} OK records to Zoho CRM.\n"
+              f"[info] To complete data manually: edit the Excel and run:\n"
               f"       python vendor_data_normalizer_zoho.py --from-excel {output_path} "
               f"--module {module}")
 
