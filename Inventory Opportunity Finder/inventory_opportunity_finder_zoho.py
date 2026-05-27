@@ -16,11 +16,13 @@ Oportunidades detectadas:
 Salida:
   1. Reporte en terminal
   2. inventory_opportunities_zoho.xlsx — Excel con 3 hojas
+  3. (opcional) Writeback a Zoho Inventory — actualiza descripción de items no-OK
 
 Usage:
   python inventory_opportunity_finder_zoho.py
   python inventory_opportunity_finder_zoho.py --days 60 --top 10
   python inventory_opportunity_finder_zoho.py --output reporte.xlsx
+  python inventory_opportunity_finder_zoho.py --writeback
 
 Variables de entorno requeridas:
   ZOHO_CLIENT_ID
@@ -262,7 +264,7 @@ def fetch_sales_velocity(auth: ZohoAuth, days: int) -> dict:
 def build_dataframe(items_df: pd.DataFrame, velocity: dict) -> pd.DataFrame:
     """Combina items con velocidad de ventas. Items sin historial → 0.01 (evita div/0)."""
     items_df["Avg Daily Sales"] = items_df["_item_id"].map(velocity).fillna(0.01)
-    items_df = items_df.drop(columns=["_item_id"])
+    # _item_id se preserva con prefijo _ para uso en writeback; las hojas Excel lo omiten.
 
     for col in ("Units In Stock", "Unit Cost ($)", "Sale Price ($)",
                 "Reorder Level", "Supplier Lead Time (days)"):
@@ -647,16 +649,84 @@ def write_excel_output(df: pd.DataFrame, summary: str, path: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# STEP 8 — WRITEBACK TO ZOHO INVENTORY (opcional)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_ACTION_MESSAGES = {
+    "OVERSTOCK":     "Promoción o devolución al proveedor.",
+    "STOCKOUT_RISK": "REORDENAR YA — stock insuficiente para el lead time.",
+    "REPRICE_UP":    "Probar aumento de precio (+8%).",
+}
+
+
+def writeback_to_zoho_inventory(auth: ZohoAuth, df: pd.DataFrame) -> None:
+    """
+    Para cada item con oportunidad detectada (no-OK), actualiza su campo
+    `description` en Zoho Inventory con el tipo, score y acción recomendada.
+
+    Endpoint: PUT /inventory/v1/items/{item_id}?organization_id=...
+    Body:     {"description": "..."}
+    """
+    print("\n" + "=" * 60)
+    print("STEP 8 — WRITEBACK TO ZOHO INVENTORY")
+    print("=" * 60)
+
+    if "_item_id" not in df.columns:
+        print("  [error] _item_id no encontrado. Asegúrate de no haberlo eliminado del DataFrame.")
+        return
+
+    df_action = df[df["opportunity_type"] != "OK"].copy()
+    if df_action.empty:
+        print("  Sin oportunidades detectadas — writeback omitido.")
+        return
+
+    today    = datetime.now().strftime("%Y-%m-%d")
+    total_ok  = 0
+    total_err = 0
+
+    print(f"  Items a actualizar: {len(df_action)}\n")
+
+    for _, row in df_action.iterrows():
+        item_id = str(row["_item_id"])
+        otype   = str(row["opportunity_type"])
+        score   = row["opportunity_score"]
+        name    = str(row.get("Product Name", item_id))
+        action  = _ACTION_MESSAGES.get(otype, "Revisar.")
+
+        description = f"[ANÁLISIS {today} | {otype} | Score {score:.1f}] {action}"
+
+        resp = requests.put(
+            f"{auth.api_base}/inventory/v1/items/{item_id}",
+            headers=auth.inv_headers(),
+            params={"organization_id": auth.org_id},
+            json={"description": description},
+            timeout=30,
+        )
+
+        if resp.status_code in (200, 201):
+            print(f"  ✅ {name[:35]:<35}  {otype}")
+            total_ok += 1
+        else:
+            print(f"  ❌ {name[:35]:<35}  HTTP {resp.status_code}: {resp.text[:120]}")
+            total_err += 1
+
+    print("-" * 60)
+    print(f"  Writeback complete — ✅ {total_ok} actualizados  ❌ {total_err} errores")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description="Inventory Opportunity Finder — Zoho Inventory")
-    parser.add_argument("--output", "-o", default=OUTPUT_FILE, help="Archivo Excel de salida")
-    parser.add_argument("--top",    "-t", type=int, default=8,
+    parser.add_argument("--output",    "-o", default=OUTPUT_FILE, help="Archivo Excel de salida")
+    parser.add_argument("--top",       "-t", type=int, default=8,
                         help="Top N oportunidades a mostrar (default: 8)")
-    parser.add_argument("--days",   "-d", type=int, default=90,
+    parser.add_argument("--days",      "-d", type=int, default=90,
                         help="Días de historial de ventas para calcular velocidad (default: 90)")
+    parser.add_argument("--writeback", "-w", action="store_true",
+                        help="Actualizar descripción de items con oportunidades en Zoho Inventory")
     args = parser.parse_args()
 
     for var in ("ZOHO_CLIENT_ID", "ZOHO_CLIENT_SECRET", "ZOHO_REFRESH_TOKEN", "ZOHO_ORG_ID"):
@@ -686,6 +756,13 @@ def main():
     # Excel output
     write_excel_output(df_analyzed, summary, args.output)
     print(f"\n[done] {args.output} listo.\n")
+
+    if args.writeback:
+        writeback_to_zoho_inventory(auth, df_analyzed)
+    else:
+        n_action = (df_analyzed["opportunity_type"] != "OK").sum()
+        print(f"[info] Writeback omitido. "
+              f"Usa --writeback para etiquetar {n_action} items con oportunidades en Zoho Inventory.\n")
 
 
 if __name__ == "__main__":
